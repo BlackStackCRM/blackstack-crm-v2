@@ -747,16 +747,16 @@ class AgencyService {
       [
         cloud.id,
         companyId,
-        cloud.provider_company_id || providerCompanyId,
+        cloud.provider_company_id || providerCompanyId || null,
         cloud.agency_code,
         cloud.name,
-        cloud.legal_name,
-        cloud.contact_name,
-        cloud.contact_email,
-        cloud.contact_phone,
-        cloud.city,
-        cloud.state,
-        cloud.country,
+        cloud.legal_name ?? null,
+        cloud.contact_name ?? null,
+        cloud.contact_email ?? null,
+        cloud.contact_phone ?? null,
+        cloud.city ?? null,
+        cloud.state ?? null,
+        cloud.country ?? null,
         cloud.status || 'PENDING',
         cloud.is_active !== undefined ? Number(cloud.is_active) : 0,
       ],
@@ -789,6 +789,19 @@ class AgencyService {
         agency = this.getForCompany(agencyId, providerCompanyId);
       }
     }
+
+    // FIX (Assign Administrator 500): the caller may pass a CLOUD-only agency
+    // (no local mirror row, e.g. the local agency_code differs from the cloud
+    // code). The local inserts below reference agencies(id)/companies(id); with
+    // no local row the FK fails and the raw SQLite error surfaced as a generic
+    // 500. Ensure an idempotent local stub keyed by the cloud id, then use that
+    // id consistently for the local writes.
+    try {
+      this.getForCompany(agencyId, providerCompanyId);
+    } catch (localErr) {
+      await this._ensureLocalAgencyStub(agency, providerCompanyId);
+    }
+    agencyId = agency.id;
 
     if (!email || !EMAIL_RE.test(String(email).trim())) {
       throw new ValidationError('A valid administrator email address is required.');

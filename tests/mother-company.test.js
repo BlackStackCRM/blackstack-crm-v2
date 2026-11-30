@@ -559,6 +559,46 @@ describe('agency administrator assignment', () => {
     expect(caught.message).not.toMatch(/UNIQUE constraint/i);
   });
 
+  test('assigns an administrator for a CLOUD-only agency (no local mirror row)', async () => {
+    // Regression: the cloud agency has no local row (local agency_code differs),
+    // so the local agency_administrators insert hit an FK violation and the raw
+    // SQLite error surfaced as a generic 500. The service must create an
+    // idempotent local stub keyed by the cloud id, then link the admin.
+    const cloudId = `cloud-${Date.now()}`;
+    const cloud = {
+      id: cloudId,
+      agency_code: `CLOUD-${Date.now()}`,
+      company_id: `cloud-company-${Date.now()}`,
+      provider_company_id: MC_COMPANY,
+      name: 'Cloud Only Agency',
+      status: 'ACTIVE',
+      is_active: 1,
+    };
+    const email = `cloud-${Date.now()}@agency.example`;
+    const row = await svc.assignAdministrator(cloudId, {
+      email, fullName: 'Cloud Admin', password: PW,
+      actor: fixtures.mcActor, providerCompanyId: MC_COMPANY,
+      agency: cloud, supabaseUserId: '00000000-0000-0000-0000-000000000001',
+    });
+    expect(row.email).toBe(email);
+    // The local stub now exists, so the FK target is present.
+    expect(svc.findByCode(cloud.agency_code)).toBeTruthy();
+    const link = db.get('SELECT agency_id FROM agency_administrators WHERE id=?', [row.id]);
+    expect(link.agency_id).toBe(cloudId);
+
+    // Duplicate protection: repeating the same assignment creates NO second link.
+    const linksBefore = db.get('SELECT COUNT(*) c FROM agency_administrators').c;
+    let caught = null;
+    try {
+      await svc.assignAdministrator(cloudId, {
+        email, fullName: 'Cloud Admin', password: PW,
+        actor: fixtures.mcActor, providerCompanyId: MC_COMPANY, agency: cloud,
+      });
+    } catch (e) { caught = e; }
+    expect(caught, 'a duplicate assignment must be rejected').toBeTruthy();
+    expect(db.get('SELECT COUNT(*) c FROM agency_administrators').c).toBe(linksBefore);
+  });
+
   test('revoking disables the login account too', () => {
     const userId = db.get('SELECT user_id FROM agency_administrators WHERE id=?', [fixtures.adminId]).user_id;
     svc.revokeAdministrator(fixtures.agencyAId, {
