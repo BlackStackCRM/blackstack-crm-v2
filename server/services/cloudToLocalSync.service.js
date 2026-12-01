@@ -220,6 +220,22 @@ async function syncUserCompanyFromCloud(db, identity, log = console) {
     // display-only mirror exactly like the agency branch above so the local
     // INSERT OR IGNORE below can create the company row. No cloud write, no
     // invented tenant data beyond the already-established local company_id.
+    // OWNERSHIP NOTE (Phase 2.23F B7, revised 2.23W): this synthesised company
+    // and the local `users.company_id` are DESKTOP DISPLAY + TENANT-COMPATIBILITY
+    // state. `users.company_id` may scope LOCAL tenant/session access, but it is
+    // NOT a source of Mother Company provider ownership or provider authorization.
+    //
+    // Authoritative provider identity lives in the cloud database:
+    //   * `agencies.provider_company_id` - the agency's provider company.
+    //   * `mother_company_admins.provider_company_id` - the MC administrator's
+    //     provider binding.
+    // In the cloud database `current_mc_provider_company_id()` resolves the active
+    // MC administrator's binding (introduced by migration 108, whose production
+    // application is not assumed here). This Node file does not call it.
+    //
+    // The legacy local 'default' company is a display/compatibility sentinel
+    // only; it is never a real Mother Company provider and never evidence of a
+    // provider binding.
     company = { id: companyId, name: 'BlackStack', status: 'ACTIVE' };
   }
   if (!company && companyId === null) {
