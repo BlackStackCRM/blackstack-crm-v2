@@ -104,6 +104,47 @@ function isValidSecretKeyFormat(key) {
   return trimmed.startsWith('sb_secret_') || trimmed.length > 0;
 }
 
+// ── Mother Company provider identity (fail closed) ────────────────────────
+//
+// The legacy build hard-coded `default` as the Mother Company provider. That was
+// the install-wide SENTINEL company ("BlackStack Default Company"), never a legal
+// Mother Company, and it is still used as the provider of every legacy agency.
+// Treating it as an ownership identity is therefore incorrect and unsafe.
+//
+// The provider identity is now REQUIRED and must come from trusted server-side
+// configuration (BOOTSTRAP_MC_COMPANY_ID). There is no default: a missing,
+// empty, or sentinel value fails closed. A client can never supply it.
+//
+// E2E provider ids (`e2e-provider-…`) are test artifacts, never a legal Mother
+// Company identity, so they are rejected by the same fail-closed guard.
+
+const LEGACY_PROVIDER_IDS = new Set(['', 'default', 'null', 'undefined']);
+
+// Case-normalized prefix: E2E ids must not bypass validation via casing.
+const E2E_PROVIDER_PREFIX = 'e2e-provider-';
+
+/**
+ * True when the value can never be a Mother Company identity: the legacy
+ * sentinel set, or an E2E test provider id (any casing, trimmed).
+ */
+function isLegacyProviderId(value) {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  if (LEGACY_PROVIDER_IDS.has(normalized)) return true;
+  return normalized.startsWith(E2E_PROVIDER_PREFIX);
+}
+
+/**
+ * Resolve the authoritative Mother Company provider company id.
+ * Returns null when it is not configured or is the legacy sentinel (fail closed).
+ */
+function resolveProviderCompanyId(env = process.env) {
+  const raw = env.BOOTSTRAP_MC_COMPANY_ID;
+  const value = String(raw ?? '').trim();
+  if (!value) return null;
+  if (isLegacyProviderId(value)) return null;
+  return value;
+}
+
 // ── Secure password input ─────────────────────────────────────────────────
 
 /**
@@ -259,7 +300,15 @@ async function createAuthUser(sbAdmin, password) {
 
 // ── Step 3: Provision local SQLite mirror ────────────────────────────────
 
-function provisionLocalMirror(supabaseUserId, password, q, qAll, qRun, localDb) {
+function provisionLocalMirror(supabaseUserId, password, q, qAll, qRun, localDb, providerCompanyId) {
+  // Fail closed: the Mother Company provider identity is mandatory and is NEVER
+  // the legacy `default` sentinel. No provider row is created implicitly.
+  if (!providerCompanyId || isLegacyProviderId(providerCompanyId)) {
+    throw new Error(
+      'Mother Company provider company id is not configured. Set BOOTSTRAP_MC_COMPANY_ID ' +
+      'to a real companies.id (never "default"). Refusing to provision.',
+    );
+  }
   const tx = () => {
     // Ensure the local user row exists (idempotent)
     const existing = q(
@@ -278,7 +327,9 @@ function provisionLocalMirror(supabaseUserId, password, q, qAll, qRun, localDb) 
         info(`Bound local user id=${existing.id} to Supabase UUID ${supabaseUserId}`);
       }
     } else {
-      // Create the local mirror row
+      // Create the local mirror row. `company_id='default'` is the LOCAL FK anchor
+      // for the mirror row only; it is NOT the Mother Company provider identity
+      // (that is `providerCompanyId`, stored in mother_company_providers above).
       qRun(
         `INSERT INTO users (id, company_id, username, email, password_hash, full_name, role, status, hierarchy_role, supabase_user_id)
          VALUES (?, ?, ?, ?, ?, ?, 'ADMIN', 'ACTIVE', NULL, ?)`,
@@ -306,19 +357,22 @@ function provisionLocalMirror(supabaseUserId, password, q, qAll, qRun, localDb) 
       info(`role_mother_company already assigned to local user.`);
     }
 
-    // Ensure mother_company_providers mapping exists (idempotent)
+    // Ensure the mother_company_providers mapping exists for the EXPLICIT provider id
+    // (idempotent). The legacy build hard-coded company_id='default', which made the
+    // sentinel look like the Mother Company. That is never valid: `default` is the
+    // install-wide fallback company, not a legal entity.
     const provider = q('SELECT id FROM mother_company_providers WHERE company_id = ?', [
-      'default',
+      providerCompanyId,
     ]);
     if (!provider) {
       qRun(
         `INSERT INTO mother_company_providers (id, company_id, display_name, legal_name, contact_email, is_active)
          VALUES (?, ?, ?, ?, ?, 1)`,
-        ['mc_provider_001', 'default', 'BlackStack Mother Company', 'BlackStack CRM', TARGET_EMAIL],
+        [`mc_provider_${providerCompanyId}`, providerCompanyId, 'BlackStack Mother Company', 'BlackStack CRM', TARGET_EMAIL],
       );
-      info(`Created mother_company_providers mapping for company 'default'.`);
+      info(`Created mother_company_providers mapping for company '${providerCompanyId}'.`);
     } else {
-      info(`mother_company_providers mapping already exists.`);
+      info(`mother_company_providers mapping already exists for company '${providerCompanyId}'.`);
     }
   };
 
@@ -334,7 +388,7 @@ function provisionLocalMirror(supabaseUserId, password, q, qAll, qRun, localDb) 
 
 // ── Step 4: Verify local state ───────────────────────────────────────────
 
-function verifyLocalState(supabaseUserId, q, qAll) {
+function verifyLocalState(supabaseUserId, q, qAll, providerCompanyId) {
   const user = q(
     "SELECT id, email, username, role, status, hierarchy_role, supabase_user_id FROM users WHERE email = ?",
     [TARGET_EMAIL],
@@ -366,10 +420,13 @@ function verifyLocalState(supabaseUserId, q, qAll) {
 
   const provider = q(
     'SELECT id FROM mother_company_providers WHERE company_id = ?',
-    ['default'],
+    [providerCompanyId],
   );
   if (!provider) {
-    throw new Error('mother_company_providers mapping missing for company default.');
+    throw new Error(`mother_company_providers mapping missing for company ${providerCompanyId}.`);
+  }
+  if (isLegacyProviderId(providerCompanyId)) {
+    throw new Error('Refusing to verify a legacy sentinel provider identity.');
   }
 
   return user;
@@ -380,6 +437,18 @@ function verifyLocalState(supabaseUserId, q, qAll) {
 async function main() {
   // Validate configuration before creating any clients.
   const supabaseUrl = validateConfig();
+
+  // Resolve the provider identity BEFORE any cloud or local write. Fail closed when
+  // it is missing or is the legacy sentinel — never fall back to `default`.
+  const providerCompanyId = resolveProviderCompanyId();
+  if (!providerCompanyId) {
+    fail(
+      'BOOTSTRAP_MC_COMPANY_ID is not set (or is the legacy "default" sentinel). ' +
+      'Set it to the real Mother Company companies.id and re-run. No changes were made.',
+      1,
+    );
+  }
+  info(`Mother Company provider company id: ${providerCompanyId}`);
 
   let authUser = null;
   let localUser = null;
@@ -429,16 +498,16 @@ async function main() {
     }
 
     // Step 3: Provision local mirror
-    provisionLocalMirror(authUser.id, password, q, qAll, qRun, localDb);
+    provisionLocalMirror(authUser.id, password, q, qAll, qRun, localDb, providerCompanyId);
 
     // Step 4: Verify
-    localUser = verifyLocalState(authUser.id, q, qAll);
+    localUser = verifyLocalState(authUser.id, q, qAll, providerCompanyId);
 
     info('Bootstrap complete.');
     info(`  Supabase Auth UUID: ${authUser.id}`);
     info(`  Local user id: ${localUser.id}`);
     info(`  Roles: ADMIN, MOTHER_COMPANY`);
-    info(`  Provider mapping: default → BlackStack Mother Company`);
+    info(`  Provider mapping: ${providerCompanyId} → BlackStack Mother Company`);
 
     process.exit(0);
   } catch (e) {
@@ -468,6 +537,8 @@ module.exports = {
   verifyLocalState,
   resolveAdminSecretKey,
   isValidSecretKeyFormat,
+  isLegacyProviderId,
+  resolveProviderCompanyId,
   fail,
   warn,
   info,

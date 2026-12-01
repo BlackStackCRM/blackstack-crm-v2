@@ -243,7 +243,7 @@ describe('provisionLocalMirror', () => {
     const qAll = (sql, params = []) => mockDb.prepare(sql).all(...params);
     const qRun = (sql, params = []) => mockDb.prepare(sql).run(...params);
 
-    provisionLocalMirror(FAKE_AUTH_UUID, 'some-password', q, qAll, qRun, mockDb);
+    provisionLocalMirror(FAKE_AUTH_UUID, 'some-password', q, qAll, qRun, mockDb, 'company_mc_blackstack');
 
     // Verify localDb.exec('BEGIN') and ('COMMIT') were called
     expect(mockDb.exec).toHaveBeenCalledWith('BEGIN');
@@ -286,7 +286,7 @@ describe('provisionLocalMirror', () => {
     const qAll = (sql, params = []) => mockDb.prepare(sql).all(...params);
     const qRun = (sql, params = []) => mockDb.prepare(sql).run(...params);
 
-    provisionLocalMirror(FAKE_AUTH_UUID, 'some-password', q, qAll, qRun, mockDb);
+    provisionLocalMirror(FAKE_AUTH_UUID, 'some-password', q, qAll, qRun, mockDb, 'company_mc_blackstack');
 
     // Verify localDb.exec('BEGIN') and ('COMMIT') were called
     expect(mockDb.exec).toHaveBeenCalledWith('BEGIN');
@@ -316,7 +316,7 @@ describe('provisionLocalMirror', () => {
     const qAll = (sql, params = []) => mockDb.prepare(sql).all(...params);
     const qRun = (sql, params = []) => mockDb.prepare(sql).run(...params);
 
-    expect(() => provisionLocalMirror(FAKE_AUTH_UUID, 'pw', q, qAll, qRun, mockDb)).toThrow(
+    expect(() => provisionLocalMirror(FAKE_AUTH_UUID, 'pw', q, qAll, qRun, mockDb, 'company_mc_blackstack')).toThrow(
       /role_mother_company not found/,
     );
   });
@@ -352,7 +352,7 @@ describe('verifyLocalState', () => {
     const q = (sql, params = []) => mockDb.prepare(sql).get(...params);
     const qAll = (sql, params = []) => mockDb.prepare(sql).all(...params);
 
-    const user = verifyLocalState(FAKE_AUTH_UUID, q, qAll);
+    const user = verifyLocalState(FAKE_AUTH_UUID, q, qAll, 'company_mc_blackstack');
     expect(user.email).toBe(TARGET_EMAIL);
     expect(user.supabase_user_id).toBe(FAKE_AUTH_UUID);
     expect(user.role).toBe('ADMIN');
@@ -374,7 +374,7 @@ describe('verifyLocalState', () => {
     const q = (sql, params = []) => mockDb.prepare(sql).get(...params);
     const qAll = (sql, params = []) => mockDb.prepare(sql).all(...params);
 
-    expect(() => verifyLocalState(FAKE_AUTH_UUID, q, qAll)).toThrow(
+    expect(() => verifyLocalState(FAKE_AUTH_UUID, q, qAll, 'company_mc_blackstack')).toThrow(
       /does not match Auth UUID/,
     );
   });
@@ -395,7 +395,7 @@ describe('verifyLocalState', () => {
     const q = (sql, params = []) => mockDb.prepare(sql).get(...params);
     const qAll = (sql, params = []) => mockDb.prepare(sql).all(...params);
 
-    expect(() => verifyLocalState(FAKE_AUTH_UUID, q, qAll)).toThrow(
+    expect(() => verifyLocalState(FAKE_AUTH_UUID, q, qAll, 'company_mc_blackstack')).toThrow(
       /role_mother_company not assigned/,
     );
   });
