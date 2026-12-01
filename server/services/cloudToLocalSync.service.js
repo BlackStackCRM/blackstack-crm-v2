@@ -144,18 +144,21 @@ async function syncUserCompanyFromCloud(db, identity, log = console) {
   if (!companyId && meta.agency_id && isUuid(meta.agency_id)) agencyId = meta.agency_id;
 
   if (!companyId && !agencyId) {
-    // RLS-scoped: agency_administrators rows are visible to the caller only
-    // where their subtree policy permits — the caller's own link always is.
-    const { data: adminRows } = await sb
-      .from('agency_administrators')
-      .select('agency_id, role_code, agencies!inner(id, company_id)')
-      .eq('email', email).eq('status', 'ACTIVE').limit(1);
-    const link = adminRows && adminRows[0];
-    if (link && link.agencies) {
-      agencyId = link.agency_id;
-      companyId = link.agencies.company_id;
-      role = role || String(link.role_code || '').toLowerCase();
-    }
+    // PHASE 2.18 (security remediation): the anonymous `agency_administrators`
+    // read that used to live here is REMOVED.
+    //
+    // Why it was unsafe: it queried the table with the ANON key and filtered on
+    // an `email` column that does not exist in the cloud schema (migration 004),
+    // so it was already a silent no-op — while the table itself had RLS
+    // DISABLED, letting any anon client enumerate every Mother Company's
+    // administrators (Phase 2.17 B1).
+    //
+    // The tenant is resolved above from `profiles` (RLS self-row, read with the
+    // caller's own Supabase access token). If that did not resolve a tenant we
+    // FAIL CLOSED here rather than falling back to an unrestricted read; the
+    // Mother Company bootstrap below still covers the platform operator, and
+    // every other account is reported as NO_TENANT.
+    log.info && log.info('[cloud-sync] agency_administrators anon lookup disabled (RLS hardening) — tenant unresolved from profiles');
   }
 
   if (!companyId && !agencyId) {
