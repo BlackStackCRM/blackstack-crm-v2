@@ -349,6 +349,12 @@ router.post('/agencies/:id/administrators',
           agency = localByCode;
         }
       }
+      // The provisioning service verifies the agency in the CLOUD, whose PK is a
+      // UUID. A LOCAL-only agency id (agy_*) is not a UUID, so Postgres rejected
+      // the lookup (22P02) and the desktop showed a generic 500. Map to the same
+      // deterministic cloud UUID that sync uses.
+      const { resolveCloudAgencyId, translateProvisionError } = require('../services/agency-admin-cloud');
+      const cloudAgencyId = resolveCloudAgencyId(agency, localAgencyId);
       const normalizedEmail = String(email || '').trim().toLowerCase();
       const existingLocal = service.db.get('SELECT id, status FROM users WHERE lower(trim(email)) = ?', [normalizedEmail]);
       const existingLink = existingLocal && service.db.get(
@@ -374,18 +380,24 @@ router.post('/agencies/:id/administrators',
 
       let identity = null;
       if (useProvisioning) {
-        identity = await provision.provisionAgencyAuthUser({
-          email: normalizedEmail,
-          password,
-          agencyId: (agency && agency.id) || localAgencyId,
-          callerJwt: req.headers.authorization,
-        });
+        try {
+          identity = await provision.provisionAgencyAuthUser({
+            email: normalizedEmail,
+            password,
+            agencyId: cloudAgencyId,
+            callerJwt: req.headers.authorization,
+          });
+        } catch (provisionErr) {
+          // Translate transport/lookup faults into safe, actionable messages
+          // instead of the generic 500 mask.
+          throw translateProvisionError(provisionErr);
+        }
       } else if (sb) {
         identity = await ensureAgencyAuthUser(sb, {
           email: normalizedEmail,
           username,
           password,
-          agencyId: (agency && agency.id) || localAgencyId,
+          agencyId: cloudAgencyId,
           existingUser: authMatch,
         });
       }
@@ -427,7 +439,7 @@ router.post('/agencies/:id/administrators',
           user_id: identity.user.id,
           username: String(username || normalizedEmail).trim().toLowerCase(),
           role: 'agency',
-          agency_id: (agency && agency.id) || localAgencyId,
+          agency_id: cloudAgencyId,
           parent_user_id: null,
           must_change_password: true,
           is_active: true,
