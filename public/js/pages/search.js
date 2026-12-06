@@ -78,15 +78,19 @@ window.PageModules.search = {
       const types = Array.from(this.state.types);
       const res = await API.get('/search', { q, types: types.join(',') });
       this.renderResults(container, res?.data || res || {}, q);
-    } catch (err) { this.renderErrorState(container, err); }
+    } catch (err) { this.renderErrorState(container, err, q); }
   },
 
-  renderErrorState(container, err) {
+  escHtml(s) {
+    return String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  },
+
+  renderErrorState(container, err, q) {
     container.innerHTML = `
       <div class="p-12 text-center">
         <span class="material-symbols-outlined text-[48px] text-error/60">cloud_off</span>
         <p class="font-body-md text-on-surface mt-2">Search failed</p>
-        <p class="font-body-sm text-body-sm text-on-surface-variant">${escHtml(err?.message || 'Unable to reach the server. Please try again.')}</p>
+        <p class="font-body-sm text-body-sm text-on-surface-variant">${this.escHtml(err?.message || 'Unable to reach the server. Please try again.')}</p>
         <button id="search-retry" class="mt-4 px-4 py-2 rounded-lg bg-primary text-on-primary font-label-md">Retry</button>
       </div>`;
     const retryBtn = container.querySelector('#search-retry');

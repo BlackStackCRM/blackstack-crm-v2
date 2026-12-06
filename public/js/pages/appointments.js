@@ -109,12 +109,12 @@ window.PageModules.appointments = {
     let related = null;
     const contactWrap = modal.element.querySelector('#apt-contact-wrap');
     const orgWrap = modal.element.querySelector('#apt-org-wrap');
-    const contactSelector = new EntitySelector(modal.element.querySelector('#apt-contact-selector'), {
+    new EntitySelector(modal.element.querySelector('#apt-contact-selector'), {
       type: 'contact', placeholder: 'Select contact...', allowCreate: true,
       onCreate: () => window.PageModules.contacts.openFormAndWait(),
       onChange: (c) => { related = c ? { contactId: c.id, organizationId: c.organizationId || c.organization_id || null } : null; },
     });
-    const orgSelector = new EntitySelector(modal.element.querySelector('#apt-org-selector'), {
+    new EntitySelector(modal.element.querySelector('#apt-org-selector'), {
       type: 'organization', placeholder: 'Select organization...',
       onChange: (o) => { related = o ? { organizationId: o.id, contactId: null } : null; },
     });

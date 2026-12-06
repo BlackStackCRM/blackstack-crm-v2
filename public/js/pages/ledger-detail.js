@@ -46,7 +46,6 @@ window.PageModules.ledgerDetail = {
     const balanceColor = balance >= 0 ? 'text-green-400' : 'text-red-400';
     const groupName = (account.account_group && (account.account_group.name || account.account_group)) || (account.group && account.group.name) || '—';
     const parentGroup = account.group_name || groupName || '—';
-    const obEntry = account.opening_balance_entry || account.openingBalanceEntry;
 
     return `
       <div class="space-y-stack-lg max-w-6xl mx-auto p-6">

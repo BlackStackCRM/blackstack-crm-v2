@@ -1,12 +1,19 @@
 // Central role and capability checks for role-based UI rendering.
 // The server remains authoritative; these helpers only shape the interface.
+//
+// PHASE 1 (old account architecture removal): the account-management
+// capabilities (createAgency / createSubAgency / createCustomer /
+// manageSubAgencies / manageCustomers / viewMotherCompany / viewAgencyControl /
+// viewCustomerTenants) and their helper methods have been retired together with
+// the Mother Company / Agency / Sub-Agency / Customer hierarchy. Only the CRM
+// capabilities (viewUsers / viewSettings) and role normalization remain.
 (function () {
   'use strict';
 
   const ROLE_CAPABILITIES = {
-    platform: ['createAgency', 'createSubAgency', 'createCustomer', 'manageSubAgencies', 'manageCustomers', 'viewUsers', 'viewSettings', 'viewMotherCompany', 'viewAgencyControl'],
-    agency: ['createSubAgency', 'createCustomer', 'manageSubAgencies', 'manageCustomers', 'viewUsers', 'viewSettings', 'viewAgencyControl'],
-    sub_agency: ['createCustomer', 'manageCustomers', 'viewCustomerTenants'],
+    platform: ['viewUsers', 'viewSettings'],
+    agency: ['viewUsers', 'viewSettings'],
+    sub_agency: [],
     customer_tenant: ['viewSettings'],
   };
 
@@ -46,16 +53,8 @@
       const permissions = Array.isArray(user && user.permissions) ? user.permissions : [];
       return permissions.includes('*') || permissions.includes(permission);
     },
-    canCreateAgency() { return this.can('createAgency'); },
-    canCreateSubAgency() { return this.can('createSubAgency'); },
-    canCreateCustomer() { return this.can('createCustomer'); },
-    canManageSubAgencies() { return this.can('manageSubAgencies'); },
-    canManageCustomers() { return this.can('manageCustomers'); },
     canViewUsers() { return this.can('viewUsers'); },
     canViewSettings() { return this.can('viewSettings'); },
-    canViewMotherCompany() { return this.can('viewMotherCompany'); },
-    canViewAgencyControl() { return this.can('viewAgencyControl'); },
-    canViewCustomerTenants() { return this.can('viewCustomerTenants'); },
   };
 
   window.RolePermissions = RolePermissions;

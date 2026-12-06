@@ -1,5 +1,5 @@
 const { InventoryService } = require('../services/inventory.service');
-const { ValidationError, NotFoundError } = require('../utils/errors');
+const { NotFoundError } = require('../utils/errors');
 
 /**
  * Inventory Management Controller

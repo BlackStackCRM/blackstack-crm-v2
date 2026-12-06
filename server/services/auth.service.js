@@ -6,6 +6,7 @@ const { AuditRepository } = require('../repositories/audit.repository');
 const { generateId } = require('../utils/generateId');
 const { AuthenticationError, ValidationError, NotFoundError } = require('../utils/errors');
 const { resolveHierarchyRole } = require('./rbac.service');
+const { permissionsForHierarchyRole } = require('../auth/rolePermissions');
 
 class AuthService {
   constructor(conn) {
@@ -79,14 +80,16 @@ class AuthService {
         : 'Cannot sign in: this installation is missing its Supabase configuration. Reinstall or repair the application so the packaged credentials are restored, then try again.');
     }
 
-    // Cloud VERIFIED → sync the account/company down, then proceed with the
-    // (now-existing) local mirror row.
+    // Cloud VERIFIED → resolve the AUTHENTICATED Supabase profile (authoritative
+    // identity) and ensure minimal local session anchor, then proceed
+    // with the (now-existing) local session anchor.
     try {
       const { syncUserCompanyFromCloud } = require('./cloudToLocalSync.service');
       const result = await syncUserCompanyFromCloud(this.conn, {
         email: identifier,
         supabaseUserId: cloud.userId,
         accessToken: cloud.accessToken,
+        refreshToken: cloud.refreshToken,
       }, console);
       console.log('[auth] cloud-first sync result:', result && result.synced, result && result.reason);
     } catch (e) {
@@ -106,16 +109,18 @@ class AuthService {
       : null;
     if (!user) user = await this.userRepo.findByIdentifier(email);
 
-    if (!user) {
-      // Cloud verified but the local mirror failed: we cannot build a session
-      // for a user we have no local row for.
-      console.warn('[auth] login failed for', email, '(no local row after verified cloud login)');
+    // SUPABASE-FIRST IDENTITY: a local users row is NEVER required to log in.
+    // The Supabase Auth UUID (cloudUid) is the authoritative account identity.
+    // A pre-existing local mirror row is used only for legacy continuity and is
+    // never created here. If no cloud UID is available the login cannot proceed.
+    const identityId = user ? user.id : cloudUid;
+    if (!identityId) {
+      console.warn('[auth] login failed for', email, '(no cloud identity)');
       throw new AuthenticationError('Invalid credentials.');
     }
-    // P1: bind the mirror row to the cloud identity (idempotent). This is what
-    // makes the NEXT login on ANY PC resolve by UUID even if that device's
-    // mirror was seeded before the link existed.
-    if (cloudUid && user.supabase_user_id !== cloudUid) {
+    // Bind an existing mirror row to the cloud identity (idempotent). Never
+    // creates a row; only repairs the supabase_user_id link on a legacy row.
+    if (user && cloudUid && user.supabase_user_id !== cloudUid) {
       try {
         this.conn.run('UPDATE users SET supabase_user_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [cloudUid, user.id]);
         user.supabase_user_id = cloudUid;
@@ -124,11 +129,12 @@ class AuthService {
       }
     }
 
-    if (user.status?.toUpperCase() !== 'ACTIVE') throw new AuthenticationError('Invalid credentials.');
+    if (user && user.status?.toUpperCase() !== 'ACTIVE') throw new AuthenticationError('Invalid credentials.');
 
-    const hierarchyRole = resolveHierarchyRole(this.conn, user);
+    // PHASE 1P-J: hierarchyRole now comes from Supabase profile (getProfile), not local resolution
+    // const hierarchyRole = resolveHierarchyRole(this.conn, user); // LEGACY - removed
 
-    const withRoles = this.userRepo.getUserWithRoles(user.id) || { roles: [], permissions: [] };
+    const withRoles = user ? (this.userRepo.getUserWithRoles(user.id) || { roles: [], permissions: [] }) : { roles: [], permissions: [] };
     let permissions = withRoles.permissions || [];
     const roles = withRoles.roles || [];
     // ADMIN role implies full access (matches Authorizer wildcard support).
@@ -137,79 +143,98 @@ class AuthService {
     }
     // Safety net: make sure the seeded super-admin always gets an explicit
     // ADMIN/MOTHER_COMPANY session even if role lookup ever returns empty.
-    if (user.email === 'admin@blackstack.local') {
+    if (user && user.email === 'admin@blackstack.local') {
       permissions = Array.from(new Set([...(permissions || []), '*']));
       if (!roles.length) roles.push({ id: 'role_admin', code: 'ADMIN', name: 'Administrator' });
     }
 
-    // FIX (RBAC, Task 4a): hierarchy accounts created through /accounts/create
-    // carry hierarchy_role but no role_permissions rows — their permission list
-    // would be empty and every scoped endpoint would 403. Every role gets
-    // dashboard.view: all three land on #dashboard after login.
-    if (hierarchyRole === 'agency') {
-      permissions = Array.from(new Set([...(permissions || []),
-        'dashboard.view', 'notifications.view',
-        'agency_control.subagencies.view', 'agency_control.subagencies.create',
-        'agency_control.agencies.manage', 'agency_control.customers.manage']));
-    } else if (hierarchyRole === 'sub_agency') {
-      permissions = Array.from(new Set([...(permissions || []),
-        'dashboard.view', 'notifications.view',
-        'agency_control.customers.manage']));
-    } else if (hierarchyRole === 'customer_tenant') {
-      // Customer account capabilities come from its assigned business modules;
-      // hierarchy account-management grants are intentionally absent.
-      permissions = Array.from(new Set([...(permissions || []),
-        'dashboard.view', 'notifications.view']));
+    // FIX (RBAC, Task 4a): hierarchy accounts carry hierarchy_role but no
+    // role_permissions rows — their permission list would be empty and every
+    // scoped endpoint would 403. The baseline grants are a deterministic
+    // function of the CLOUD hierarchy role (single source of truth in
+    // auth/rolePermissions), merged with any explicit local grants.
+    // hierarchyRole will be set from profileShape below
+    // permissions = Array.from(new Set([...(permissions || []),
+    //   ...permissionsForHierarchyRole(hierarchyRole)]));
+
+    if (user) this.userRepo.updateLastLogin(user.id);
+
+    // PHASE 1G: resolve the authoritative profile (hierarchyRole + cloud agency
+    // UUID) BEFORE issuing the token so the signed JWT carries the authorization
+    // claims. A privileged role is NEVER inferred from email/request input, and
+    // no token is issued when the profile identity is incomplete/inconsistent.
+    const profileShape = await this.getProfile({ userId: identityId, companyId: user ? user.company_id : 'default' }, cloud.accessToken);
+    const hierarchyRoleClaim = profileShape.hierarchyRole;
+    const agencyIdClaim = profileShape.agencyId || null;
+    const companyIdClaim = profileShape.companyId || (user ? user.company_id : 'default') || 'default';
+    if (!hierarchyRoleClaim) {
+      console.warn('[auth] login refused for', email, '(incomplete profile identity)');
+      throw new AuthenticationError('Invalid credentials.');
+    }
+    if (['agency', 'sub_agency'].includes(hierarchyRoleClaim) && !agencyIdClaim) {
+      console.warn('[auth] login refused for', email, '(missing agency scope for role ' + hierarchyRoleClaim + ')');
+      throw new AuthenticationError('Invalid credentials.');
     }
 
-    this.userRepo.updateLastLogin(user.id);
+    // Merge cloud baseline permissions with any local grants
+    permissions = Array.from(new Set([...(permissions || []),
+      ...permissionsForHierarchyRole(hierarchyRoleClaim)]));
 
     const session = SessionManager.createSession(
       {
-        id: user.id,
-        email: user.email,
-        full_name: user.full_name,
-        role: user.role
+        id: identityId,
+        email: profileShape.email || (user ? user.email : email),
+        full_name: profileShape.fullName || (user ? user.full_name : ''),
+        role: profileShape.role || (user ? user.role : 'user')
       },
       {
-        companyId: user.company_id,
-        branchId: user.branch_id,
+        companyId: companyIdClaim,
+        branchId: user ? user.branch_id : null,
         permissions,
         roleIds: roles.map(r => r.id),
-        sessionId: generateId('sess')
+        sessionId: generateId('sess'),
+        // PHASE 1G additive claims (server-signed; sourced from the authenticated
+        // Supabase profile via getProfile — agencyId is the cloud UUID).
+        hierarchyRole: hierarchyRoleClaim,
+        agencyId: agencyIdClaim,
+        parentUserId: profileShape.parentUserId || (user ? user.parent_user_id : null) || null,
+        supabaseUserId: cloudUid,
       }
     );
     const verifiedSession = SessionManager.verifyToken(session.token);
     if (verifiedSession && verifiedSession.exp) {
-      this.conn.run('INSERT OR REPLACE INTO auth_sessions(session_id,user_id,company_id,issued_at,expires_at,last_seen_at,revoked_at) VALUES(?,?,?,?,?,CURRENT_TIMESTAMP,NULL)',
-        session.sessionId, user.id, user.company_id, new Date(verifiedSession.iat * 1000).toISOString(), new Date(verifiedSession.exp * 1000).toISOString());
+      const issuedAt = new Date(verifiedSession.iat * 1000).toISOString();
+      const expiresAt = new Date(verifiedSession.exp * 1000).toISOString();
+      try {
+        // Cloud-identity session: no local users anchor required (migration 111).
+        this.conn.run(
+          'INSERT OR REPLACE INTO auth_sessions(session_id,user_id,supabase_user_id,identity_version,company_id,issued_at,expires_at,last_seen_at,revoked_at) VALUES(?,?,?,?,?,?,?,CURRENT_TIMESTAMP,NULL)',
+          session.sessionId, user ? user.id : null, cloudUid, 2, companyIdClaim, issuedAt, expiresAt);
+      } catch (e) {
+        // Pre-migration database (no supabase_user_id column yet): legacy insert.
+        this.conn.run('INSERT OR REPLACE INTO auth_sessions(session_id,user_id,company_id,issued_at,expires_at,last_seen_at,revoked_at) VALUES(?,?,?,?,?,CURRENT_TIMESTAMP,NULL)',
+          session.sessionId, identityId, companyIdClaim, issuedAt, expiresAt);
+      }
     }
 
     this.auditRepo.log({
-      id: generateId('aud'), company_id: user.company_id, user_id: user.id,
-      action: 'USER_LOGIN', entity_type: 'USER', entity_id: user.id,
+      id: generateId('aud'), company_id: companyIdClaim, user_id: identityId,
+      action: 'USER_LOGIN', entity_type: 'USER', entity_id: identityId,
       session_id: session.sessionId
     });
 
-    const fullName = user.full_name || '';
-    const nameParts = fullName.split(' ');
-    const firstName = nameParts[0] || '';
-    const lastName = nameParts.slice(1).join(' ') || '';
-
-    // FIX (login payload parity): reuse getProfile's resolved agencyId +
-    // hierarchyRole so the LOGIN response carries the same shape as
+    // FIX (login payload parity): reuse the profile resolved above (hierarchyRole +
+    // agencyId) so the LOGIN response carries the same shape as
     // /api/auth/profile. Previously the login payload omitted both, so the
     // frontend's persisted session user had agencyId: undefined and the
     // Create Customer Tenant modal blocked on "Could not determine your
     // agency" until a second profile round-trip succeeded.
-    const profileShape = this.getProfile({ userId: user.id, companyId: user.company_id });
-
     return {
       token: session.token,
       user: {
         ...profileShape,
-        branchId: user.branch_id,
-        lastLogin: user.last_login_at
+        branchId: user ? user.branch_id : null,
+        lastLogin: user ? user.last_login_at : null
       },
       expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString()
     };
@@ -360,7 +385,14 @@ class AuthService {
 
   logout(token, context) {
     if (context) {
-      this.conn.run('UPDATE auth_sessions SET revoked_at=CURRENT_TIMESTAMP WHERE session_id=? AND user_id=?', context.sessionId, context.userId);
+      try {
+        // Revoke by session id, matching either a legacy local user_id or a
+        // Supabase-anchored session (user_id NULL, supabase_user_id set).
+        this.conn.run('UPDATE auth_sessions SET revoked_at=CURRENT_TIMESTAMP WHERE session_id=? AND (user_id=? OR supabase_user_id=?)', context.sessionId, context.userId, context.userId);
+      } catch (e) {
+        // Pre-migration database: legacy single-column revoke.
+        this.conn.run('UPDATE auth_sessions SET revoked_at=CURRENT_TIMESTAMP WHERE session_id=? AND user_id=?', context.sessionId, context.userId);
+      }
       this.auditRepo.log({
         id: generateId('aud'), company_id: context.companyId, user_id: context.userId,
         action: 'USER_LOGOUT', entity_type: 'USER', entity_id: context.userId,
@@ -454,88 +486,164 @@ class AuthService {
     return this.userRepo.updateUser(userId, companyId, updates);
   }
 
-  getProfile(context) {
+  /**
+   * PHASE 1L: the profile is read AUTHORITATIVELY from Supabase under the
+   * caller's own RLS token. There is NO local mirror reconstruction and NO
+   * fallback: missing/inactive profile, invalid token, unavailable/timeout or
+   * query error all fail closed. The caller-supplied context userId is used
+   * ONLY as a required-identity guard, never as authority to read another
+   * user's profile (the Supabase row is always the token's own subject).
+   */
+  async getProfile(context, accessToken) {
     if (!context || !context.userId) throw new AuthenticationError('Authentication required.');
-    const user = this.userRepo.findById(context.userId, context.companyId);
-    if (!user) throw new NotFoundError('User', context.userId);
-    const hierarchyRole = resolveHierarchyRole(this.conn, user);
-    const withRoles = this.userRepo.getUserWithRoles(user.id) || { roles: [], permissions: [] };
-    let permissions = withRoles.permissions || [];
-    const roles = withRoles.roles || [];
-    if (roles.some(r => r.code === 'ADMIN' || r.id === 'role_admin')) {
-      permissions = Array.from(new Set([...(permissions || []), '*']));
+
+    const { readCloudProfile } = require('../auth/cloudProfile');
+    const { getUserAccessToken } = require('../auth/userTokenProvider');
+    const { decodeUnsafe } = require('../auth/cloudSession');
+    const { getSupabaseUrl, getAnonKey, supabaseCreateClient } = require('../config/supabase');
+
+    const token = accessToken || await getUserAccessToken();
+    const result = await readCloudProfile({
+      getUserAccessToken: async () => token,
+      createAuthedClient: (t) => supabaseCreateClient(getSupabaseUrl(), getAnonKey(), {
+        global: { headers: { Authorization: `Bearer ${t}` } },
+        auth: { persistSession: false, autoRefreshToken: false },
+      }),
+      decodeToken: decodeUnsafe,
+    });
+
+    if (!result || result.ok !== true) {
+      console.warn('[auth] getProfile refused (fail-closed):', result && result.reason);
+      throw new AuthenticationError('Profile unavailable');
     }
-    if (user.email === 'admin@blackstack.local') {
-      permissions = Array.from(new Set([...(permissions || []), '*']));
-      if (!roles.length) roles.push({ id: 'role_admin', code: 'ADMIN', name: 'Administrator' });
-    }
-    // FIX (login payload parity): hierarchy accounts created through
-    // /accounts/create carry hierarchy_role but no role_permissions rows.
-    // login() already merges these baseline permissions; getProfile must too,
-    // or /api/auth/profile (and now the login payload, which reuses this
-    // builder) would return an empty permission list and the role-scoped UI
-    // would never render.
-    if (hierarchyRole === 'agency') {
-      permissions = Array.from(new Set([...(permissions || []),
-        'dashboard.view', 'notifications.view',
-        'agency_control.subagencies.view', 'agency_control.subagencies.create',
-        'agency_control.agencies.manage', 'agency_control.customers.manage']));
-    } else if (hierarchyRole === 'sub_agency') {
-      permissions = Array.from(new Set([...(permissions || []),
-        'dashboard.view', 'notifications.view',
-        'agency_control.customers.manage']));
-    } else if (hierarchyRole === 'customer_tenant') {
-      permissions = Array.from(new Set([...(permissions || []),
-        'dashboard.view', 'notifications.view']));
-    }
-    const fullName = user.full_name || '';
-    const nameParts = fullName.split(' ');
-    // FIX (RBAC UI, Task 1): expose the hierarchy role + the agency id this
-    // user administers so the frontend can render role-scoped UI (My Hierarchy
-    // nav item, page gating). hierarchy_role is the server-side authority
-    // (set at account creation, never client-editable); agencyId comes from
-    // the agency_administrators link (null for customer_tenant accounts —
-    // their tenancy is company_id).
-    const agencyLink = hierarchyRole !== 'customer_tenant' && hierarchyRole !== 'platform'
-      ? this.userRepo.conn.get('SELECT a.id AS agency_id FROM agency_administrators aa JOIN agencies a ON a.id = aa.agency_id WHERE aa.user_id = ? AND aa.status = \'ACTIVE\' LIMIT 1', [user.id])
-      : null;
-    // FIX (sub_agency agencyId null): legacy sub-agency accounts created before
-    // the account flow started attaching an agency_administrators link + own
-    // agency row resolve to NULL here, which broke the My Hierarchy create
-    // modal ("Parent agency must be selected"). Fallback chain:
-    //   1. the administrators link (above),
-    //   2. an agencies row whose company_id matches the user's tenant company,
-    //   3. the PARENT user's agency link (users.parent_user_id) — the agency
-    //      the sub-agency was created under; the correct scoping anchor when
-    //      the account has no agency row of its own.
-    if (!agencyLink && hierarchyRole !== 'customer_tenant' && hierarchyRole !== 'platform') {
-      const byCompany = this.userRepo.conn.get('SELECT id AS agency_id FROM agencies WHERE company_id = ? LIMIT 1', [user.company_id]);
-      if (byCompany) {
-        return this._profilePayload(user, roles, permissions, byCompany.agency_id);
-      }
-      if (user.parent_user_id) {
-        const byParent = this.userRepo.conn.get('SELECT a.id AS agency_id FROM agency_administrators aa JOIN agencies a ON a.id = aa.agency_id WHERE aa.user_id = ? AND aa.status = \'ACTIVE\' LIMIT 1', [user.parent_user_id]);
-        if (byParent) {
-          return this._profilePayload(user, roles, permissions, byParent.agency_id);
-        }
-      }
-      // FIX (sub_agency agencyId null — re-assigned parent): when the parent
-      // operator was re-assigned (MC assignAdministrator revokes the old row
-      // and links a NEW user + NEW agency row), the old parent_user_id resolves
-      // to nothing. Fallback 4: the agencies row sharing the account's own
-      // tenant company (users.company_id) — the tenant company is preserved
-      // across the reassignment, so this anchors the account to the correct
-      // (re-created) agency row without hardcoding any id.
-      const byOwnCompany = this.userRepo.conn.get('SELECT id AS agency_id FROM agencies WHERE company_id = ? LIMIT 1', [user.company_id]);
-      if (byOwnCompany) {
-        return this._profilePayload(user, roles, permissions, byOwnCompany.agency_id);
-      }
-    }
-    return this._profilePayload(user, roles, permissions, agencyLink ? agencyLink.agency_id : null);
+
+    const p = result.profile;
+    const permissions = permissionsForHierarchyRole(p.role);
+    return this._cloudProfilePayload(p, permissions);
   }
 
-  /** Shared profile payload builder — agencyId is resolved by getProfile's
-   *  fallback chain and passed in, keeping the shape identical everywhere. */
+  /** Cloud-sourced profile payload — preserves the existing response shape. */
+  _cloudProfilePayload(p, permissions) {
+    const fullName = p.username || p.email || '';
+    const nameParts = String(fullName).split(' ');
+    return {
+      id: p.userId,
+      email: p.email,
+      fullName,
+      firstName: nameParts[0] || '',
+      lastName: nameParts.slice(1).join(' ') || '',
+      role: p.role,
+      status: p.isActive ? 'ACTIVE' : 'INACTIVE',
+      companyId: p.companyId,
+      branchId: null,
+      lastLogin: null,
+      hierarchyRole: p.role,
+      agencyId: p.agencyId || null,
+      mustChangePassword: p.mustChangePassword,
+      roles: [],
+      permissions
+    };
+  }
+
+  /**
+   * SUPABASE-FIRST PROFILE UPDATE.
+   *
+   * Targets the authenticated cloud identity (auth.uid()). The `profiles`
+   * row is updated under the caller's own RLS token — no local users anchor is
+   * required. A legacy local mirror row is updated only for display fields when
+   * one already exists (never created here). Email changes require the Supabase
+   * admin API (service role) and are therefore not performed on the desktop.
+   */
+  async updateProfileCloud(user, data = {}, deps = {}) {
+    if (!user || !user.userId) throw new AuthenticationError('Authentication required.');
+
+    const updates = {};
+    if (data.first_name !== undefined || data.last_name !== undefined) {
+      const fn = data.first_name || '';
+      const ln = data.last_name || '';
+      updates.full_name = (fn + ' ' + ln).trim();
+    }
+    if (data.username !== undefined) updates.username = data.username;
+    if (Object.keys(updates).length === 0) {
+      throw new ValidationError('No fields to update');
+    }
+
+    const cloudUid = user.supabaseUserId || user.userId;
+
+    // Cloud: update the caller's own profiles row (RLS self-update).
+    const getUserAccessToken = deps.getUserAccessToken
+      || require('../auth/userTokenProvider').getUserAccessToken;
+    const { getSupabaseUrl, getAnonKey, supabaseCreateClient } = deps.config || require('../config/supabase');
+    const token = await getUserAccessToken();
+    if (token) {
+      const client = supabaseCreateClient(getSupabaseUrl(), getAnonKey(), {
+        global: { headers: { Authorization: `Bearer ${token}` } },
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const cloudUpdates = {};
+      if (updates.username !== undefined) cloudUpdates.username = updates.username;
+      const { error } = await client.from('profiles').update(cloudUpdates).eq('user_id', cloudUid);
+      if (error) throw new Error('Cloud profile update failed: ' + error.message);
+    }
+
+    // Legacy local mirror (display fields only; only if a local row exists).
+    if (user.supabaseUserId === undefined || user.supabaseUserId === null) {
+      return this.updateProfile(user.userId, user.companyId, data);
+    }
+    return { ...updates, cloudSynced: Boolean(token) };
+  }
+
+  /**
+   * SUPABASE-FIRST PASSWORD CHANGE.
+   *
+   * Verifies the current password in Supabase Auth and writes the new one THERE
+   * using the caller's own email claim. No local users row is required and no
+   * local password hash is used.
+   */
+  async changePasswordCloud(user, oldPassword, newPassword, deps = {}) {
+    if (!user || !user.email) throw new AuthenticationError('Authentication required.');
+    if (!oldPassword || !newPassword) {
+      throw new ValidationError('userId, oldPassword, and newPassword are required.');
+    }
+    if (newPassword.length < 8) {
+      throw new ValidationError('New password must be at least 8 characters long.');
+    }
+
+    const { isConfigured, getSupabaseClient } = deps.config || require('../config/supabase');
+    if (!isConfigured()) {
+      throw new Error('Cannot change password: the authentication service is not configured on this machine.');
+    }
+    const sb = getSupabaseClient();
+    const email = String(user.email).trim().toLowerCase();
+    const { data: signIn, error: signInErr } = await sb.auth.signInWithPassword({ email, password: oldPassword });
+    if (signInErr || !signIn || !signIn.session) {
+      throw new AuthenticationError('Current password is incorrect.');
+    }
+    const { error: updErr } = await sb.auth.updateUser(
+      { password: newPassword },
+      { token: signIn.session.access_token },
+    );
+    if (updErr) throw new Error('Cloud password update failed: ' + updErr.message);
+
+    // Best-effort legacy local flag clear (only when a local mirror row exists).
+    if (user.supabaseUserId === undefined || user.supabaseUserId === null) {
+      try {
+        this.conn.run('UPDATE users SET must_change_password = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [user.userId]);
+      } catch { /* no local mirror — nothing to clear */ }
+    }
+
+    try {
+      this.auditRepo.log({
+        id: generateId('aud'), company_id: user.companyId || 'default', user_id: null,
+        action: 'PASSWORD_CHANGED_CLOUD', entity_type: 'USER', entity_id: user.userId,
+        session_id: user.sessionId || null,
+      });
+    } catch { /* audit must never break the password change */ }
+
+    return { success: true, cloudSynced: true };
+  }
+
+  /** Shared profile payload builder — retained for legacy internal callers. */
   _profilePayload(user, roles, permissions, agencyId) {
     const fullName = user.full_name || '';
     const nameParts = fullName.split(' ');

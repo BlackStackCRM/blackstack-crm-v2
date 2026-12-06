@@ -255,7 +255,6 @@ class VoucherRepository extends AccountingBaseRepository {
       const now = new Date().toISOString();
 
       const totalDebit = lines.reduce((sum, l) => sum + (parseFloat(l.debit_amount) || 0), 0);
-      const totalCredit = lines.reduce((sum, l) => sum + (parseFloat(l.credit_amount) || 0), 0);
       const totalAmount = totalDebit;
 
       this.conn.prepare(`
@@ -302,7 +301,6 @@ class VoucherRepository extends AccountingBaseRepository {
       const voucherId = generateId('vch');
       const now = new Date().toISOString();
       const totalDebit = lines.reduce((sum, l) => sum + (parseFloat(l.debit_amount) || 0), 0);
-      const totalCredit = lines.reduce((sum, l) => sum + (parseFloat(l.credit_amount) || 0), 0);
       const totalAmount = totalDebit;
 
       this.conn.prepare(`

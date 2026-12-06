@@ -55,9 +55,6 @@ const VALID_TRANSITIONS = {
   PARTIAL: new Set(['PAID', 'CANCELLED']),
 };
 
-/** Reverse transitions (for unpost / un-cancel if needed). */
-const REVERSIBLE_TO_DRAFT = new Set(['APPROVED']);
-
 class CustomerBillService {
   constructor(conn) {
     this.conn = conn;
@@ -99,7 +96,6 @@ class CustomerBillService {
   // ─── Draft / Create ────────────────────────────────────────────────────
   createBill(data, userId) {
     const companyId = data.company_id || 'default';
-    const now = new Date().toISOString();
     const billId = generateId('bill');
     const invoiceNumber = data.invoice_number || this.generateInvoiceNumber(companyId);
 
@@ -606,7 +602,6 @@ class CustomerBillService {
   _buildBillJELines(bill, mappings, userId) {
     const lines = [];
     const narration = `Customer Bill ${bill.bill_number}`;
-    const totalPaise = toPaise(bill.total);
 
     // Debit: Customer Receivable
     lines.push({
@@ -1085,9 +1080,6 @@ class CustomerBillService {
 
       // Update bill status
       const newBalance = toMoney(bill.balance || 0) - amount;
-      let newStatus = bill.status;
-      if (newBalance <= 0.01) newStatus = 'WRITTEN_OFF';
-      else newStatus = 'WRITTEN_OFF'; // Mark as written off; balance still tracked
 
       this.conn.prepare(`
         UPDATE bills SET status = ?, balance = ?, paid_amount = ?, updated_at = datetime('now')
@@ -1804,7 +1796,6 @@ class CustomerBillService {
     }
 
     return this.conn.transaction(() => {
-      const now = new Date().toISOString();
       let reversalJournalEntryId = null;
 
       // Reverse the credit note's journal entry using existing JE reversal architecture
@@ -1873,7 +1864,6 @@ class CustomerBillService {
     }
 
     return this.conn.transaction(() => {
-      const now = new Date().toISOString();
       let reversalJournalEntryId = null;
 
       if (voucher.journal_entry_id) {

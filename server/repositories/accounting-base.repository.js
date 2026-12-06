@@ -1,5 +1,4 @@
 const { BaseRepository } = require('./BaseRepository');
-const { NotFoundError, ValidationError } = require('../utils/errors');
 
 class AccountingBaseRepository extends BaseRepository {
   constructor(conn, tableName) {

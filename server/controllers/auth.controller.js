@@ -84,7 +84,7 @@ class AuthController {
 
   async updateProfile(req, res, next) {
     try {
-      const result = this.service.updateProfile(req.user.userId, req.user.companyId, req.body);
+      const result = await this.service.updateProfileCloud(req.user, req.body);
       res.json(successResponse(result));
     } catch (err) {
       next(err);
@@ -94,7 +94,7 @@ class AuthController {
   async changePassword(req, res, next) {
     try {
       const { current_password, old_password, new_password } = req.body;
-      await this.service.changePassword(req.user.userId, current_password || old_password, new_password, req.user);
+      await this.service.changePasswordCloud(req.user, current_password || old_password, new_password);
       res.json(successResponse({ message: 'Password changed successfully' }));
     } catch (err) {
       next(err);

@@ -48,7 +48,7 @@ class CollectionsRepository extends AccountingBaseRepository {
   }
 
   updateCollectionRule(ruleId, companyId, data, userId) {
-    const rule = this.getCollectionRule(ruleId, companyId);
+    const company = this._company(companyId);
     const now = new Date().toISOString();
     const sets = [];
     const params = [];
@@ -379,7 +379,7 @@ class CollectionsRepository extends AccountingBaseRepository {
     // Check if already calculated today (idempotency)
     const existing = this.conn.get(
       `SELECT * FROM interest_charges WHERE company_id = ? AND bill_id = ? AND calculation_date = ?`,
-      [company, billId, calcDate]
+      [company, billId, calculationDate]
     );
     if (existing) return existing;
 
@@ -509,6 +509,7 @@ class CollectionsRepository extends AccountingBaseRepository {
   }
 
   writeOffBadDebt(caseId, companyId, userId, accountingEngine) {
+    const company = this._company(companyId);
     const case_ = this.getBadDebtCase(caseId, companyId);
     if (case_.status !== 'APPROVED') throw new ValidationError(`Cannot write off bad debt case in status ${case_.status}`);
 
@@ -542,23 +543,9 @@ class CollectionsRepository extends AccountingBaseRepository {
   }
 
   reverseBadDebtCase(caseId, companyId, userId) {
+    const company = this._company(companyId);
     const case_ = this.getBadDebtCase(caseId, companyId);
     if (case_.status !== 'WRITTEN_OFF') throw new ValidationError('Only written-off cases can be reversed');
-
-    // Create reversing journal entry
-    if (case_.journal_entry_id) {
-      // Create a reversing voucher
-      const voucherData = {
-        voucher_type: 'BAD_DEBT_REVERSAL',
-        voucher_date: new Date().toISOString().split('T')[0],
-        description: `Reversal of bad debt write-off for bill ${case_.bill_id}`,
-        contact_id: case_.customer_id,
-        bill_id: case_.bill_id,
-        currency: 'INR',
-        exchange_rate: 1.0,
-        lines: []
-      };
-    }
 
     this.conn.run(
       'UPDATE bad_debt_cases SET status = ?, updated_at = ? WHERE id = ? AND company_id = ?',

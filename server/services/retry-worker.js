@@ -24,7 +24,6 @@
  */
 'use strict';
 
-const path = require('path');
 const { getConn } = require('../utils/db');
 const { retryPending } = require('../services/supabase.service.js');
 
@@ -121,8 +120,15 @@ function startRetryWorker() {
  * Stop the periodic retry worker.
  *
  * - Clears the interval timer.
- * - Waits for any in-flight retry pass to complete before returning, so a
- *   `SIGTERM` / `SIGINT` cannot interrupt a `retryPending(db)` pass midway.
+ * - Does NOT wait for an in-flight retry pass to finish: this function is
+ *   synchronous and fire-and-forget. It returns as soon as the timer is
+ *   cleared, and any in-flight pass keeps running to completion in the
+ *   background. A `SIGTERM` / `SIGINT` can therefore still interrupt a
+ *   `retryPending(db)` pass midway; callers that need a bounded wait must
+ *   await the pass themselves (see `pauseRetryWorker`).
+ * - When a pass is in flight, a `Promise.race` against a 10 s timeout is
+ *   started for logging purposes only; it is not returned or awaited, and all
+ *   timers involved are `unref()`'d so they cannot keep the process alive.
  *
  * Safe to call when the worker was never started.
  */
@@ -132,9 +138,11 @@ function stopRetryWorker() {
   }
   clearInterval(retryTimer);
   retryTimer = null;
-  // Wait for an in-flight pass to finish before returning (graceful shutdown).
-  // FIX 2: await the in-flight async pass directly; fall back to the flag-poll
-  // only if a pass is somehow running without a registered promise.
+  // Fire-and-forget logging only: does NOT wait for the in-flight pass to
+  // finish. Promise.race + 10 s timeout are started solely to log "Stopped."
+  // once the pass settles (or the timeout fires); neither is returned or awaited.
+  // FIX 2: the in-flight async pass is referenced directly; the flag-poll path
+  // is a fallback for a pass running without a registered promise.
   if (inFlightPass) {
     Promise.race([
       inFlightPass,
@@ -143,10 +151,10 @@ function stopRetryWorker() {
     return;
   }
   if (isRetrying) {
-    const settle = new Promise((resolve) => {
+    const settle = new Promise((r) => {
       const check = () => {
         if (!isRetrying) {
-          resolve();
+          r();
         } else {
           setTimeout(check, 20).unref();
         }
@@ -154,9 +162,11 @@ function stopRetryWorker() {
       check();
     });
     // Do not block indefinitely.
-    setTimeout(() => {
-      resolve();
-    }, 10_000).unref();
+    Promise.race([
+      settle,
+      new Promise((r) => setTimeout(r, 10_000).unref()),
+    ]).finally(() => console.log('[retry-worker] Stopped.'));
+    return;
   }
   console.log('[retry-worker] Stopped.');
 }

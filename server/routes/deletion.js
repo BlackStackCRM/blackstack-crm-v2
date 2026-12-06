@@ -13,7 +13,7 @@ const { getConn } = require('../utils/db');
 const { successResponse } = require('../utils/response');
 const { authMiddleware } = require('../middleware/auth');
 const { requirePermission } = require('../middleware/rbac');
-const { AppError, AuthorizationError } = require('../utils/errors');
+const { AuthorizationError } = require('../utils/errors');
 
 const router = express.Router();
 

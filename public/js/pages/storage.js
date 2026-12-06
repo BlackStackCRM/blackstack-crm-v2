@@ -18,11 +18,6 @@ window.PageModules.storage={
     searchBulkControls.className='mt-3 flex flex-wrap items-center gap-2';
     searchBulkControls.innerHTML='<button id="storage-search-select-all" type="button" class="underline text-sm">Select all removable</button><button id="storage-search-clear-selection" type="button" class="underline text-sm">Clear selection</button><span id="storage-search-selection-count" class="text-sm text-on-surface-variant">0 selected</span><button id="storage-search-remove-local" type="button" class="rounded-lg border border-error px-3 py-2 text-sm text-error" disabled>Remove selected local</button><button id="storage-search-remove-cloud" type="button" class="rounded-lg border border-error px-3 py-2 text-sm text-error" disabled>Remove selected cloud</button>';
     document.getElementById('storage-search-results').before(searchBulkControls);
-    const dangerZone=document.createElement('section');
-    dangerZone.id='storage-danger-zone';
-    dangerZone.className='mt-6 rounded-xl border-2 border-error bg-error-container/30 p-5';
-    dangerZone.innerHTML='<div class="flex flex-wrap items-start justify-between gap-4"><div><h2 class="text-xl font-semibold text-error">Danger Zone</h2><p class="mt-2 max-w-3xl text-sm">Factory reset permanently removes tenant users, companies, agencies, assignments, wallets, CRM records, audit history, cloud-sync history, and other company-scoped rows.</p><p class="mt-2 text-sm"><strong>Kept:</strong> the platform admin account, the required default company, system roles, permissions, and schema migrations.</p></div><button id="storage-purge-all" type="button" class="rounded-lg bg-error px-4 py-2 font-semibold text-white">Factory Reset (Purge All Tenant Data)</button></div>';
-    pageContent.append(dangerZone);
     const esc=v=>String(v==null?'—':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const bytes=n=>{n=Number(n||0);if(n<1024)return n+' B';if(n<1048576)return (n/1024).toFixed(1)+' KB';return (n/1048576).toFixed(2)+' MB';};
     const progress=document.getElementById('storage-progress');
@@ -134,16 +129,7 @@ window.PageModules.storage={
     };
     document.getElementById('storage-search-remove-local').addEventListener('click',()=>removeSearchSelection('local'));
     document.getElementById('storage-search-remove-cloud').addEventListener('click',()=>removeSearchSelection('cloud'));
-    const confirmPurgeAll=()=>new Promise(resolve=>{
-      let settled=false;const finish=value=>{if(!settled){settled=true;resolve(value);}};
-      const modal=new Modal({title:'Factory Reset — Purge All Tenant Data',size:'md',onClose:()=>finish(null),content:'<div class="space-y-3 text-sm"><p class="font-semibold text-error">This permanently deletes tenant data from the local CRM database.</p><p><strong>Will be deleted:</strong> all non-admin users, tenant companies, agencies, assignments, wallets, CRM records, audit logs, cloud sync logs, and other company-scoped data.</p><p><strong>Will be preserved:</strong> your platform admin account, the required <code>default</code> company, system roles, permissions, and migrations.</p><label class="flex items-start gap-2 rounded-lg border p-3"><input id="storage-cloud-purge" type="checkbox" class="mt-1"><span><strong>Also purge from Supabase Cloud (Hard Delete)</strong><small class="mt-1 block">If checked, the server calls the transactional cloud purge function. If it is unavailable or fails, the local transaction is rolled back. Cloud purge and SQLite cannot share one distributed transaction.</small></span></label><p>If unchecked, no deletion request is sent to Supabase. Local sync retries are paused while the local purge runs.</p><label class="block pt-2">Type <strong>DELETE ALL DATA</strong> to enable confirmation.</label><input id="storage-purge-word" class="w-full rounded-lg border border-outline p-3" autocomplete="off"><div class="flex justify-end gap-2 pt-3"><button type="button" id="storage-purge-cancel" class="rounded-lg border px-4 py-2">Cancel</button><button type="button" id="storage-purge-confirm" class="rounded-lg bg-error px-4 py-2 font-semibold text-white" disabled>Confirm Purge</button></div></div>'});
-      modal.open();
-      const input=modal.element.querySelector('#storage-purge-word'),cloud=modal.element.querySelector('#storage-cloud-purge'),ok=modal.element.querySelector('#storage-purge-confirm');
-      input.addEventListener('input',()=>{ok.disabled=input.value!=='DELETE ALL DATA';});
-      modal.element.querySelector('#storage-purge-cancel').addEventListener('click',()=>modal.close());
-      ok.addEventListener('click',()=>{if(input.value!=='DELETE ALL DATA')return;finish({alsoPurgeSupabase:cloud.checked});modal.close();});
-    });
-    const browserMetrics=async()=>{
+const browserMetrics=async()=>{
       let bytesUsed=0;const keys=[];
       for(let i=0;i<localStorage.length;i++){
         const key=localStorage.key(i),value=localStorage.getItem(key)||'';
@@ -151,7 +137,7 @@ window.PageModules.storage={
         if(/setting|config|preference/i.test(key))keys.push(key);
       }
       let quota=null;
-      try{const estimate=await navigator.storage?.estimate?.();if(estimate&&estimate.quota)quota=estimate.quota;}catch{}
+      try{const estimate=await navigator.storage?.estimate?.();if(estimate&&estimate.quota)quota=estimate.quota;}catch{ /* intentionally empty */ }
       let sessionText='No CRM session cached',stale=0;
       const token=localStorage.getItem('crm_token');
       if(token){
@@ -180,18 +166,6 @@ window.PageModules.storage={
         document.getElementById('cloud-card').innerHTML='<div class="flex items-center justify-between"><h2 class="text-xl font-semibold">Cloud Sync (Supabase)</h2><button id="cloud-refresh" class="underline text-sm">Refresh</button></div><p class="mt-3 text-sm">Synced agency mirrors: <strong>'+Number(cloud.synced||0)+'</strong></p><div class="mt-2 grid grid-cols-2 gap-3"><p>Pending <strong>'+Number(cloud.pending||0)+'</strong></p><p>Failed <strong>'+Number(cloud.failed||0)+'</strong></p></div><p class="mt-2 text-xs text-on-surface-variant">'+(cloud.configured?'Counts come from the local sync ledger.':'Sync ledger unavailable')+'</p><div class="mt-3 flex items-center gap-3"><button id="cloud-verify" class="rounded-lg border px-3 py-2 text-sm">Verify Cloud Connection</button><span id="cloud-connection-status" class="text-sm text-on-surface-variant" role="status">Not verified</span></div><div class="mt-4 flex gap-2"><button type="button" id="sync-select-all" class="underline text-sm">Select All</button><button type="button" id="sync-clear" class="underline text-sm">Clear All</button><button id="sync-retry" class="rounded-lg border px-3 py-1 text-sm">Retry Selected</button></div><div class="mt-2 max-h-64 overflow-auto"><table class="w-full text-left text-sm"><thead><tr><th></th><th>Agency</th><th>Status</th><th>Attempts / error</th></tr></thead><tbody>'+syncQueue.map(r=>'<tr class="border-t"><td class="py-2"><input type="checkbox" class="sync-check" value="'+esc(r.agencyId)+'"></td><td>'+esc(r.agencyName||r.agencyId)+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.attempts)+' / '+esc(r.errorMessage)+'</td></tr>').join('')+'<tr><td colspan="4" class="py-2">'+(syncQueue.length?'':'No pending or failed sync records.')+'</td></tr></tbody></table></div><h3 class="mt-4 font-medium">Recent failed attempts</h3><p class="mt-1 text-sm">'+(cloud.recentFailures||[]).length+' failure log entries loaded</p>';
         await renderBrowser();
         document.getElementById('storage-refresh').onclick=load;document.getElementById('cloud-refresh').onclick=load;
-        document.getElementById('storage-purge-all').onclick=async()=>{
-          const confirmation=await confirmPurgeAll();if(!confirmation)return;
-          setBusy(true,'Purging tenant data…');
-          try{
-            const result=await API.post('/storage/purge-all-data',{confirm:'DELETE ALL DATA',alsoPurgeSupabase:confirmation.alsoPurgeSupabase});
-            const suffix=result.cloudPurged?' Supabase cloud data was also purged.':'';
-            const vacuumNote=result.vacuumed?' Database vacuum completed.':' Purge completed, but database vacuum did not finish.';
-            toast('success',(result.summary||'Factory reset completed.')+suffix+vacuumNote);
-            await load();
-          }catch(e){toast('error',e.message||'Factory reset failed; local data was rolled back.');}
-          finally{setBusy(false);}
-        };
         document.getElementById('cloud-verify').onclick=async()=>{const button=document.getElementById('cloud-verify'),status=document.getElementById('cloud-connection-status');button.disabled=true;status.textContent='Checking…';status.className='text-sm text-on-surface-variant';try{const result=await API.get('/storage/supabase/verify');status.textContent=result.connected?'Connected':'Disconnected';status.className='text-sm font-medium '+(result.connected?'text-success':'text-error');}catch(e){status.textContent='Disconnected';status.className='text-sm font-medium text-error';}finally{button.disabled=false;}};
         document.getElementById('orphan-preview').onclick=async()=>{
           const ids=[...document.querySelectorAll('.orphan-check:checked')].map(x=>x.value);if(!ids.length)return toast('error','Select at least one orphan record.');

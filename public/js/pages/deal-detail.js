@@ -69,7 +69,7 @@ window.PageModules.dealDetail = {
       try {
         const pres = await API.get('/pipelines');
         pipelines = pres?.data || pres || [];
-      } catch {}
+      } catch { /* intentionally empty */ }
       let allStages = (pipelines || []).flatMap(p => (p.stages || []).map(s => ({ id: s.id, name: s.name || s.stage_name || s.id })));
       // Fallback: if pipelines is empty or stages are missing, fetch stages directly
       if (!allStages.length) {
@@ -79,10 +79,10 @@ window.PageModules.dealDetail = {
           if (Array.isArray(stages) && stages.length) {
             allStages = stages.map(s => ({ id: s.id, name: s.name || s.stage_name || s.id }));
           }
-        } catch {}
+        } catch { /* intentionally empty */ }
       }
       this.stageMap = Object.fromEntries(allStages.map(s => [s.id, s.name]));
-    } catch {}
+    } catch { /* intentionally empty */ }
   },
 
   stageName(id) {

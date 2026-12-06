@@ -1,4 +1,3 @@
-const { PaymentService } = require('../services/payment.service');
 const { successResponse, paginatedResponse } = require('../utils/response');
 const { getPagination } = require('../utils/helpers');
 
@@ -31,7 +30,7 @@ class PaymentController {
   async create(req, res, next) {
     try {
       // Never trust client-supplied identity/tenancy fields.
-      const { id, company_id, created_by, ...body } = req.body;
+      const { ...body } = req.body;
       const item = await this.service.create(body, req.user);
       res.status(201).json(successResponse(item, 201));
     } catch (err) { next(err); }

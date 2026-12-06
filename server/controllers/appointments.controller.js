@@ -72,7 +72,6 @@ class AppointmentsController {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `, [id, req.user.companyId, contact_id || null, organization_id || null, deal_id || null, lead_id || null, customer_id || null, assigned_to || req.user.userId, title, description || null, start_time, end_time || null, location || null, outcome || null, outcome_notes || null, now, now]);
 
-      const appointment = this.conn.get('SELECT * FROM appointments WHERE id = ? AND company_id = ?', [id, req.user.companyId]);
       this.hooks.onAppointmentCreated(req.user.companyId, id);
 
       res.status(201).json(successResponse(this.conn.get(`

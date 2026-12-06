@@ -1,5 +1,4 @@
 const { InvoiceRepository } = require('../repositories/invoice.repository');
-const { PaymentRepository } = require('../repositories/payment.repository');
 const { Authorizer } = require('../auth/authorizer');
 const { NotFoundError, ValidationError } = require('../utils/errors');
 const { assertTenantRefs } = require('../utils/tenantScope');

@@ -187,7 +187,6 @@ class DeletionService {
     const totalBlocking = blocking.reduce((s, d) => s + d.count, 0);
 
     const permanentDeleteAllowed = blocking.length === 0;
-    const archiveAllowed = false; // No soft-delete; archive = permanent delete
 
     const allowedActions = [];
     if (!root.already_soft_deleted) allowedActions.push('cancel');

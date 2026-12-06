@@ -26,7 +26,7 @@ class InvoiceController {
   async create(req, res, next) {
     try {
       // Never trust client-supplied identity/tenancy fields.
-      const { id, company_id, paid_amount, balance, status, ...body } = req.body;
+      const { ...body } = req.body;
       const item = await this.service.create(body, req.user);
       res.status(201).json(successResponse(item, 201));
     } catch (err) { next(err); }
@@ -34,7 +34,7 @@ class InvoiceController {
 
   async update(req, res, next) {
     try {
-      const { id, company_id, paid_amount, balance, ...body } = req.body;
+      const { ...body } = req.body;
       const item = await this.service.update(req.params.id, body, req.user);
       res.json(successResponse(item));
     } catch (err) { next(err); }

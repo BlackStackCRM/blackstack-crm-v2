@@ -94,7 +94,7 @@ window.PageModules.receivables = {
         this.summaryCard('Current', this.fmt(aging?.current), 'schedule', 'bg-green-100 text-green-700'),
         this.summaryCard('31-60 days', this.fmt(aging?.aging_31_60 || aging?.d31_60), 'calendar_month', 'bg-yellow-100 text-yellow-700'),
       ].join('');
-    } catch {}
+    } catch { /* intentionally empty */ }
   },
 
   summaryCard(label, value, icon, colorClass) {

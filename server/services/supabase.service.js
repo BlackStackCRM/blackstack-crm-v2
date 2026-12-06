@@ -197,21 +197,6 @@ function getClient() {
   return client.supabaseCreateClient();
 }
 
-function upsertSyncRow(db, agency_id, status, attempts, error_message) {
-  const existing = db.prepare(`SELECT id FROM cloud_sync_status WHERE agency_id=?`).get(agency_id);
-  if (existing) {
-    // FIX 2 companion (audit 2026-11-02): bind params via .run(), NOT as a
-    // second prepare() arg. ConnectionAdapter.prepare(sql) takes SQL only and
-    // silently drops a second argument, so the old form ran the UPDATE with an
-    // unbound WHERE — updating zero rows and silently losing sync state
-    // (attempts never incremented, FAILED never recorded → infinite retry of
-    // dead rows, one of the resurrection mechanisms).
-    db.prepare(`UPDATE cloud_sync_status SET status=?, attempts=?, error_message=?, updated_at=CURRENT_TIMESTAMP WHERE agency_id=?`).run(status, attempts, error_message, agency_id);
-  } else {
-    db.run(`INSERT INTO cloud_sync_status (id, agency_id, status, attempts, started_at, finished_at, error_message, updated_at) VALUES (?, ?, ?, ?, NULL, NULL, ?, CURRENT_TIMESTAMP)`, `cs_${agency_id}`, agency_id, status, attempts, error_message);
-  }
-}
-
 function markRetrySuccess(db, agency_id) {
   db.run(
     `UPDATE cloud_sync_status
@@ -323,80 +308,10 @@ async function retryPending(db, options = {}) {
   return results;
 }
 
-// ── forward call (creates cloud_sync_status, then asynchronously sends) ───
-
-/** Fails open: local SQLite is authoritative; cloud send is best-effort. */
-function forwardAgencyToCloud(db, agency, actor) {
-  if (!supabaseConfig.isConfigured()) return { ok: false, reason: 'UNCONFIGURED' };
-  try {
-    const id = `cs_${agency.id}`;
-    upsertSyncRow(db, agency.id, 'PENDING', 0, null);
-    console.log('DEBUG: Agency passed to forwardAgencyToCloud:', agency);
-    process.nextTick(async () => {
-      try {
-        const w = getClient();
-        const ok = [];
-        // Ensure the agency's company row exists in Supabase before inserting
-        // the agency, because `agencies.company_id` is a FK to `companies.id`.
-        try {
-          const companyPayload = {
-            id: agency.company_id,
-            name: agency.name,
-            status: 'ACTIVE',
-          };
-          const { error: companyErr } = await w.from('companies').upsert([companyPayload], { onConflict: 'id' });
-          if (companyErr) {
-            console.error('DEBUG: Table companies failed:', companyErr.message || JSON.stringify(companyErr));
-          }
-        } catch (companyErr) {
-          console.error('DEBUG: companies sync threw:', companyErr && companyErr.message ? companyErr.message : String(companyErr));
-        }
-        const admins = db.prepare('SELECT * FROM agency_administrators WHERE agency_id = ?').all(agency.id);
-        const histories = db.prepare('SELECT * FROM agency_status_history WHERE agency_id = ?').all(agency.id);
-        // FIX 1 (audit 2026-11-02): query audit_logs by the agency's TENANT company id,
-        // not the agency row id. agency.id here is the local agencies.id; audit_logs
-        // rows carry the tenant company_id. Querying with agency.id matched nothing
-        // useful and let stale/misspaced audit rows drive a bogus cloud upsert — one
-        // of the two mechanisms that resurrected a deleted agency in Supabase.
-        const audits = db.prepare('SELECT * FROM audit_logs WHERE company_id = ?').all(agency.company_id);
-        for (const [table, fn, records] of [
-          ['agencies', upsertAgencyRow, [agency]],
-          ['agency_administrators', upsertAgAdminRow, admins],
-          ['agency_status_history', upsertStatusHistoryRow, histories],
-          ['agency_audit_entries', upsertAuditEntriesRow, audits],
-        ]) {
-          for (const rec of records) {
-            if (!rec) continue;
-            const res = await fn(w, rec, db);
-            if (!res.ok) {
-              const err = res.error instanceof Error ? res.error.message : String(res.error);
-              console.error(`DEBUG: Table ${table} failed:`, err);
-            }
-            if (res.ok) ok.push(table);
-          }
-        }
-        if (ok.length) {
-          db.prepare(`UPDATE cloud_sync_status SET status='SYNCED', attempts=(attempts+1), finished_at=CURRENT_TIMESTAMP, error_message=NULL, updated_at=CURRENT_TIMESTAMP WHERE agency_id=?`).run(agency.id);
-          db.prepare(`INSERT INTO cloud_sync_log (id, agency_id, event, status, attempts, error_message, created_at) VALUES (?,?,?,?,?,?,?)`).run(`cslog_${Date.now()}`, agency.id, 'UPDATED', 'SYNCED', 1, null, new Date().toISOString());
-        } else {
-          throw new Error('all tables failed');
-        }
-      } catch (e) {
-        const err = e instanceof Error ? e.message : String(e);
-        console.error('BACKGROUND SYNC ERROR:', err);
-        db.prepare(`UPDATE cloud_sync_status SET attempts=(attempts+1), error_message=?, updated_at=CURRENT_TIMESTAMP WHERE agency_id=?`).run(err, agency.id);
-        db.prepare(`INSERT INTO cloud_sync_log (id, agency_id, event, status, attempts, error_message, created_at) VALUES (?,?,?,?,?,?,?)`).run(`cslog_${Date.now()}`, agency.id, 'UPDATED', 'FAILED', 1, err, new Date().toISOString());
-      }
-    });
-    return { ok: true, localAffected: 1, cloudSyncId: id, status: 'PENDING', tables: [] };
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    db.prepare(`INSERT INTO cloud_sync_status (id, agency_id, status, attempts, started_at, finished_at, error_message, updated_at) VALUES (?,?,?,?,?,?,?,?)`, [
-      `cs_${agency.id}`, agency.id, 'FAILED', 1, null, null, msg, new Date().toISOString(),
-    ]);
-    return { ok: false, localAffected: 1, reason: 'UNCONFIGURED_OR_ERROR', error: msg };
-  }
-}
+// PHASE 1C (dead account code removal): forwardAgencyToCloud() and its
+// exclusive helper upsertSyncRow() have been removed — the local -> cloud
+// agency forward path had no remaining caller after the account services were
+// retired. retryPending() (used by the protected Storage module) is unchanged.
 
 /**
  * Resolve the cloud agency UUID administered by a Supabase Auth user.
@@ -423,7 +338,6 @@ async function supabaseAgencyIdForUser(supabaseUserId) {
 }
 
 module.exports = {
-  forwardAgencyToCloud,
   retryPending,
   isRetryableSupabaseError: client.isRetryableSupabaseError,
   serializeAgencyForCloud: agencyToCloud,

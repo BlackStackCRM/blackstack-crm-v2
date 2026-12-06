@@ -11,6 +11,9 @@
  *    pre-update verified backup before install
  *  - Graceful shutdown: stop server, close DB, quit
  */
+// Electron modules loaded directly (CJS entry: package.json main = electron/main.js).
+// NOTE: do NOT rely on global.electronModules (set by electron/main-entry.mjs, ESM)
+// — that file is NOT executed in the packaged app, which silently exits at startup.
 const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -196,12 +199,18 @@ function loadPackagedEnvironment() {
 loadPackagedEnvironment();
 
 // ── Single instance ─────────────────────────────────────────────────────────
-const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
-  app.quit();
-} else {
-  bootstrap();
+async function main() {
+  const gotLock = app.requestSingleInstanceLock();
+  if (!gotLock) {
+    app.quit();
+  } else {
+    bootstrap();
+  }
 }
+main().catch(err => {
+  console.error('Failed to start Electron app:', err);
+  process.exit(1);
+});
 
 function bootstrap() {
   // ── User data directory (must be set before requiring server modules) ─────

@@ -1,5 +1,3 @@
-const { DatabaseConnection } = require('../database/connection');
-const { NotFoundError } = require('../utils/errors');
 const { generateId } = require('../utils/generateId');
 
 class BaseRepository {

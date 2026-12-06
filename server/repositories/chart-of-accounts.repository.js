@@ -1,5 +1,5 @@
 const { AccountingBaseRepository } = require("./accounting-base.repository");
-const { NotFoundError, ValidationError } = require("../utils/errors");
+const { ValidationError } = require("../utils/errors");
 
 class ChartOfAccountsRepository extends AccountingBaseRepository {
   constructor(conn) {
@@ -363,7 +363,6 @@ class ChartOfAccountsRepository extends AccountingBaseRepository {
 
   // Create default chart of accounts for a new company
   createDefaultChartOfAccounts(conn, companyId, userId) {
-    const { generateId } = require("../utils/generateId");
     const now = new Date().toISOString();
     const tx = conn.transaction(() => {
       // Top-level account groups
@@ -779,12 +778,12 @@ class ChartOfAccountsRepository extends AccountingBaseRepository {
     };
     rows.forEach((r) => {
       const type = r.type.toUpperCase();
-      if (summary.hasOwnProperty(type)) summary[type] = r.count;
+      if (Object.prototype.hasOwnProperty.call(summary, type)) summary[type] = r.count;
       summary.total_accounts += r.count;
     });
     groupRows.forEach((r) => {
       const type = r.type.toUpperCase();
-      if (summary.hasOwnProperty(type)) summary[type] += r.count;
+      if (Object.prototype.hasOwnProperty.call(summary, type)) summary[type] += r.count;
       summary.total_groups += r.count;
     });
     summary.total = summary.total_accounts + summary.total_groups;

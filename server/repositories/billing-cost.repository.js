@@ -86,10 +86,9 @@ class BillRepository extends AccountingBaseRepository {
 
   createBill(bill, lines) {
     return this.conn.transaction(() => {
-      const now = new Date().toISOString();
       // `bill_date` is the API-level alias for the `bills.issue_date` column.
       // Strip it (and any other non-column keys) before building the INSERT.
-      const { bill_date: _billDate, ...billCols } = bill;
+      const { ...billCols } = bill;
       const validCols = new Set(
         this.conn.all("SELECT name FROM pragma_table_info('bills')").map((c) => c.name)
       );

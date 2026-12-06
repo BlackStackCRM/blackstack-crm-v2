@@ -18,30 +18,143 @@ const ROOT = path.resolve(__dirname, '..');
 const { createDisposableDb } = require('../scripts/assert-disposable-db');
 createDisposableDb({ suite: 'identity-mapping.test.js' }); // points process.env.DB_PATH at a disposable copy
 
-// Stub Supabase BEFORE requiring auth.service (it require()s config lazily
-// inside the call, so an env-independent stub registered via the require
-// cache patch below is sufficient).
+// Supabase stub for cloud profile and visibility queries
+const CLOUD_UID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+const VALID_PW = 'correct-password';
+
+function makeEmptyQuery() {
+  const q = {
+    select() { return q; },
+    eq() { return q; },
+    limit() { return Promise.resolve({ data: [], error: null }); },
+    in() { return q; },
+    single() { return Promise.resolve({ data: null, error: null }); },
+    maybeSingle() { return Promise.resolve({ data: null, error: null }); },
+  };
+  return q;
+}
+
+function makeProfileQuery(userId) {
+  const q = makeEmptyQuery();
+  if (userId === CLOUD_UID) {
+    q.limit = () => Promise.resolve({ 
+      data: [{ 
+        user_id: CLOUD_UID, 
+        username: 'test', 
+        email: 'test@blackstack.local',
+        role: 'customer_tenant', 
+        agency_id: null, 
+        parent_user_id: null, 
+        must_change_password: false, 
+        is_active: true 
+      }], 
+      error: null 
+    });
+  }
+  return q;
+}
+
+function makeAgencyQuery() {
+  const q = makeEmptyQuery();
+  q.limit = () => Promise.resolve({ data: [], error: null });
+  return q;
+}
+
+function makeCtaQuery() {
+  const q = makeEmptyQuery();
+  q.limit = () => Promise.resolve({ data: [], error: null });
+  return q;
+}
+
+function makeCompaniesQuery() {
+  const q = makeEmptyQuery();
+  q.limit = () => Promise.resolve({ data: [], error: null });
+  return q;
+}
+
 const stubAuth = {
-  // eslint-disable-next-line no-unused-vars
   async signInWithPassword({ email, password }) {
-    if (password === 'correct-password') {
-      return {
-        data: {
-          user: { id: CLOUD_UID, email },
-          session: { access_token: 'stub-access-token' },
-        },
-        error: null,
-      };
+    if (password !== VALID_PW) {
+      return { data: null, error: { message: 'Invalid login credentials' } };
     }
-    return { data: null, error: { message: 'Invalid login credentials' } };
+    const uid = CLOUD_UID;
+    const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+    const payload = Buffer.from(JSON.stringify({ sub: uid, email, role: 'customer_tenant' })).toString('base64url');
+    const signature = Buffer.from('stub-signature').toString('base64url');
+    const accessToken = `${header}.${payload}.${signature}`;
+    return { data: { user: { id: uid, email }, session: { access_token: accessToken } }, error: null };
+  },
+  setSession() { return { data: { session: null }, error: null }; },
+  async signOut() { return { error: null }; },
+};
+
+const stubClient = { 
+  auth: stubAuth, 
+  from(table) {
+    const q = makeEmptyQuery();
+    const originalSelect = q.select;
+    q.select = function(columns) {
+      if (table === 'profiles') {
+        return q;
+      }
+      if (table === 'agencies') {
+        return makeAgencyQuery();
+      }
+      if (table === 'customer_tenant_agencies') {
+        return makeCtaQuery();
+      }
+      if (table === 'companies') {
+        return makeCompaniesQuery();
+      }
+      return originalSelect.call(this, columns);
+    };
+    const originalEq = q.eq;
+    q.eq = function(col, val) {
+      if (table === 'profiles' && col === 'user_id') {
+        return makeProfileQuery(val);
+      }
+      if (table === 'agencies' && col === 'id') {
+        return makeAgencyQuery(val);
+      }
+      if (table === 'customer_tenant_agencies' && col === 'agency_id') {
+        return makeCtaQuery(val);
+      }
+      if (table === 'companies' && col === 'id') {
+        return makeCompaniesQuery(val);
+      }
+      return originalEq.call(this, col, val);
+    };
+    return q;
+  },
+  rpc(name) {
+    if (name === 'current_mc_provider_company_id') {
+      return Promise.resolve({ data: null, error: null });
+    }
+    if (name === 'visible_agency_ids') {
+      return Promise.resolve({ data: [], error: null });
+    }
+    if (name === 'visible_company_ids') {
+      return Promise.resolve({ data: [], error: null });
+    }
+    return Promise.resolve({ data: null, error: null });
   },
 };
 
-const CLOUD_UID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+// Create test JWT tokens
+function createTestJWT(uid, email, role) {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const payload = Buffer.from(JSON.stringify({ sub: uid, email, role })).toString('base64url');
+  const signature = Buffer.from('stub-signature').toString('base64url');
+  return `${header}.${payload}.${signature}`;
+}
+
+const TEST_JWT = createTestJWT(CLOUD_UID, 'test@blackstack.local', 'customer_tenant');
+
+// Mock getUserAccessToken and decodeUnsafe
+const userTokenProviderPath = require.resolve(path.join(ROOT, 'server/auth/userTokenProvider.js'));
+const cloudSessionPath = require.resolve(path.join(ROOT, 'server/auth/cloudSession.js'));
 
 // Patch the module cache so ../config/supabase resolves to the stub client.
-// (auth.service.js loads config/supabase lazily inside methods, so patching
-// require.cache for that exact resolved path works regardless of load order.)
 const Module = require('node:module');
 const supabaseConfigPath = require.resolve(path.join(ROOT, 'server/config/supabase.js'));
 const originalLoad = Module._load;
@@ -49,12 +162,36 @@ Module._load = function patchedLoad(request, parent, isMain) {
   if (request.endsWith('config/supabase') || request === supabaseConfigPath) {
     return {
       isConfigured: () => true,
-      getSupabaseClient: () => ({ auth: stubAuth }),
+      getSupabaseClient: () => stubClient,
       getSupabaseUrl: () => 'https://stub.supabase.co',
       getAnonKey: () => 'stub-anon-key',
       getServiceRoleKey: () => null,
       getProjectRef: () => null,
-      supabaseCreateClient: () => ({ auth: stubAuth }),
+      supabaseCreateClient: () => stubClient,
+    };
+  }
+  if (request === userTokenProviderPath || request.endsWith('auth/userTokenProvider')) {
+    return {
+      getUserAccessToken: async () => TEST_JWT,
+      resetCache: () => {},
+    };
+  }
+  if (request === cloudSessionPath || request.endsWith('auth/cloudSession')) {
+    return {
+      verifyCloudAccessToken: async () => null,
+      decodeUnsafe: (token) => {
+        if (!token) return null;
+        const parts = String(token).split('.');
+        if (parts.length !== 3) return null;
+        try {
+          const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+          return { header: {}, payload };
+        } catch {
+          return null;
+        }
+      },
+      authIssuer: () => 'https://stub.supabase.co/auth/v1',
+      jwksUrl: () => 'https://stub.supabase.co/auth/v1/.well-known/jwks.json',
     };
   }
   return originalLoad.call(this, request, parent, isMain);
@@ -193,6 +330,7 @@ describe('P1 centralized identity mapping (login)', () => {
     const result = await svc.login('sess@blackstack.local', 'correct-password');
     const sessions = db.get('SELECT COUNT(*) AS n FROM auth_sessions WHERE user_id = ?', ['usr_s']);
     expect(Number(sessions.n)).toBeGreaterThanOrEqual(1);
-    expect(result.user.id).toBe('usr_s');
+    // Supabase-only: user identity is the cloud UUID
+    expect(result.user.id).toBe(CLOUD_UID);
   });
 });

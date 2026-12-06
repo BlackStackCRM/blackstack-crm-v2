@@ -1,4 +1,3 @@
-const { DatabaseConnection } = require('../database/connection');
 const { generateId } = require('../utils/generateId');
 const { NotFoundError, ValidationError } = require('../utils/errors');
 

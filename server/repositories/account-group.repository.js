@@ -1,5 +1,4 @@
 const { AccountingBaseRepository } = require('./accounting-base.repository');
-const { ValidationError } = require('../utils/errors');
 const { generateId } = require('../utils/generateId');
 
 /**

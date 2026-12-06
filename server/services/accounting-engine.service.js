@@ -4,7 +4,7 @@ const { ChartOfAccountsRepository } = require('../repositories/chart-of-accounts
 const { FinancialYearRepository } = require('../repositories/billing-cost.repository');
 const { AccountingAuditRepository } = require('../repositories/accounting-audit.repository');
 const { Authorizer } = require('../auth/authorizer');
-const { NotFoundError, ValidationError, AppError } = require('../utils/errors');
+const { NotFoundError, ValidationError } = require('../utils/errors');
 const { assertTenantRef } = require('../utils/tenantScope');
 const { generateId } = require('../utils/generateId');
 
@@ -149,7 +149,7 @@ class AccountingEngine {
           action: 'JOURNAL_POSTED',
           entity_type: 'JOURNAL_ENTRY',
           entity_id: entryId,
-          new_values_json: JSON.stringify({ voucher_id: voucherId, entry_number: entryNumber, total_debit, total_credit, line_count: lines.length }),
+          new_values_json: JSON.stringify({ voucher_id: voucherId, entry_number: entryNumber, total_debit: totalDebit, total_credit: totalCredit, line_count: lines.length }),
           session_id: context.sessionId
         });
       } catch (e) { /* Audit logging must not break transactions */ }

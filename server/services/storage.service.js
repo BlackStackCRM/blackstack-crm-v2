@@ -6,13 +6,20 @@ const { _boundDbPath } = require('../database/connection');
 const { retryPending } = require('./supabase.service');
 const { supabaseCreateClient } = require('./supabase.client');
 const { isConfigured: isSupabaseConfigured } = require('../config/supabase');
-const { ValidationError } = require('../utils/errors');
+const { ValidationError, AppError } = require('../utils/errors');
 const { generateId } = require('../utils/generateId');
 
 const COUNT_TABLES = ['companies','users','agencies','customer_tenant_agencies','contacts','organizations','leads','deals','tasks','appointments','invoices','payments','audit_logs','cloud_sync_status','cloud_sync_log','auth_sessions'];
 const TERMINAL_DEAL_STATUSES = ['CLOSED','CLOSED_WON','CLOSED_LOST','WON','LOST','ARCHIVED','DELETED'];
 const SEARCH_SECRET_KEY = /password|token|secret|api.?key|private.?key|credential|authorization|hash|salt|cookie/i;
 const SEARCH_PROTECTED_TABLES = new Set(['users','companies','agencies','roles','permissions','role_permissions','user_roles','system_metadata','schema_migrations','auth_sessions']);
+
+// Phase 2.24H: application-level retirement of the destructive tenant purge.
+// Defence in depth: even if a future caller reaches this method directly, it
+// fails closed before any confirmation parsing, database write, or service-role
+// client construction. Member access is used so the guard is not folded away
+// as a constant condition.
+const PURGE_APPLICATION_RETIRED = Object.freeze({ retired: true });
 
 function sanitizeSearchValue(value) {
   if(Array.isArray(value))return value.map(sanitizeSearchValue);
@@ -22,7 +29,7 @@ function sanitizeSearchValue(value) {
   if(typeof value==='string'){
     const trimmed=value.trim();
     if(trimmed.startsWith('{')||trimmed.startsWith('[')){
-      try{return JSON.stringify(sanitizeSearchValue(JSON.parse(value)));}catch{}
+      try{return JSON.stringify(sanitizeSearchValue(JSON.parse(value)));}catch{ /* intentionally empty */ }
     }
     return value.replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,'[REDACTED TOKEN]');
   }
@@ -217,8 +224,8 @@ class StorageService {
   sqliteMetrics() {
     const dbPath=this.databasePath();
     let databaseSizeBytes=0,walSizeBytes=0;
-    try{databaseSizeBytes=fs.statSync(dbPath).size;}catch{}
-    try{walSizeBytes=fs.statSync(dbPath+'-wal').size;}catch{}
+try{databaseSizeBytes=fs.statSync(dbPath).size;}catch{ /* intentionally empty */ }
+try{walSizeBytes=fs.statSync(dbPath+'-wal').size;}catch{ /* intentionally empty */ }
     const rowCounts={};for(const table of COUNT_TABLES)rowCounts[table]=this.count(table);
     const softDeleted={
       inactiveUsers:this.count('users',"WHERE upper(coalesce(status,'')) IN ('INACTIVE','SUSPENDED','DELETED')"),
@@ -256,7 +263,8 @@ class StorageService {
     const recentFailures=this.tableExists('cloud_sync_log')?this.db.all("SELECT agency_id,event,status,attempts,error_message,created_at FROM cloud_sync_log WHERE status='FAILED' ORDER BY created_at DESC LIMIT 100"):[];
     return {configured:true,pending,failed,synced,queue,recentFailures};
   }
-  async purgeAllTenantData(platformUserId,body={}) {
+async purgeAllTenantData(platformUserId,body={}) {
+    if(PURGE_APPLICATION_RETIRED.retired)throw new AppError('The tenant purge feature has been retired.','PURGE_RETIRED',403);
     if(body.confirm!=='DELETE ALL DATA')throw new ValidationError('Type DELETE ALL DATA to confirm the factory reset.');
     const purgeSupabase=body.alsoPurgeSupabase===true;
     const platformUser=this.db.get('SELECT id,company_id FROM users WHERE id=?',[platformUserId]);
@@ -350,7 +358,7 @@ class StorageService {
         this.db.exec('COMMIT');
         localDeleted.before=before;
       } catch(err) {
-        try{this.db.exec('ROLLBACK');}catch{}
+        try{this.db.exec('ROLLBACK');}catch{ /* intentionally empty */ }
         throw err;
       }
     } finally {
@@ -358,8 +366,8 @@ class StorageService {
     }
 
     let vacuumed=false,vacuumError=null;
-    try{this.db.exec('VACUUM');vacuumed=true;}catch(err){vacuumError=err.message||'VACUUM failed.';}
-    try{this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');}catch{}
+try{this.db.exec('VACUUM');vacuumed=true;}catch(err){vacuumError=err.message||'VACUUM failed.';}
+try{this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');}catch{ /* intentionally empty */ }
     const summaryItems=[
       [localDeleted.users,'users'],[localDeleted.companies,'companies'],[localDeleted.agencies,'agencies'],[localDeleted.customer_tenant_agencies,'customer assignments'],[localDeleted.wallets,'wallets'],[localDeleted.contacts,'contacts'],[localDeleted.organizations,'organizations'],[localDeleted.leads,'leads'],[localDeleted.deals,'deals'],[localDeleted.tasks,'tasks'],[localDeleted.appointments,'appointments'],[localDeleted.invoices,'invoices'],[localDeleted.payments,'payments'],[localDeleted.audit_logs,'audit logs'],[localDeleted.cloud_sync_log,'cloud sync log entries']
     ].filter(([count])=>Number(count||0)>0).map(([count,label])=>Number(count)+' '+label);
@@ -424,7 +432,7 @@ class StorageService {
           this.db.run("DELETE FROM deals WHERE id=? AND company_id=? AND upper(coalesce(status,'')) IN ("+marks+")",id,check.row.company_id,...TERMINAL_DEAL_STATUSES);
           this.db.exec('RELEASE SAVEPOINT storage_orphan_delete');deleted++;
         }catch(err){
-          try{this.db.exec('ROLLBACK TO SAVEPOINT storage_orphan_delete');this.db.exec('RELEASE SAVEPOINT storage_orphan_delete');}catch{}
+          try{this.db.exec('ROLLBACK TO SAVEPOINT storage_orphan_delete');this.db.exec('RELEASE SAVEPOINT storage_orphan_delete');}catch{ /* intentionally empty */ }
           skipped.push({id,reason:/constraint|foreign key/i.test(err.message)?'Foreign-key protection skipped this record.':'Delete failed; record was skipped.'});
         }
       }
@@ -486,7 +494,7 @@ class StorageService {
           if(!Number(result.changes||0))throw new Error('User status changed before deletion.');
           this.db.exec('RELEASE SAVEPOINT storage_user_hard_delete');deleted++;
         }catch(err){
-          try{this.db.exec('ROLLBACK TO SAVEPOINT storage_user_hard_delete');this.db.exec('RELEASE SAVEPOINT storage_user_hard_delete');}catch{}
+          try{this.db.exec('ROLLBACK TO SAVEPOINT storage_user_hard_delete');this.db.exec('RELEASE SAVEPOINT storage_user_hard_delete');}catch{ /* intentionally empty */ }
           skipped.push({id,reason:/constraint|foreign key/i.test(err.message)?'Related records prevent deletion; this user was preserved.':'Delete failed; this user was preserved.'});
         }
       }
@@ -510,7 +518,7 @@ class StorageService {
           if(!Number(result.changes||0))throw new Error('User changed before deletion.');
           this.db.exec('RELEASE SAVEPOINT storage_non_admin_user_delete');deleted++;
         }catch(err){
-          try{this.db.exec('ROLLBACK TO SAVEPOINT storage_non_admin_user_delete');this.db.exec('RELEASE SAVEPOINT storage_non_admin_user_delete');}catch{}
+          try{this.db.exec('ROLLBACK TO SAVEPOINT storage_non_admin_user_delete');this.db.exec('RELEASE SAVEPOINT storage_non_admin_user_delete');}catch{ /* intentionally empty */ }
           skipped.push({id,reason:/constraint|foreign key/i.test(err.message)?'Related records prevent deletion; this user was preserved.':'Delete failed; this user was preserved.'});
         }
       }
@@ -526,7 +534,7 @@ class StorageService {
     if(confirm!=='DELETE')throw new ValidationError('Type DELETE to confirm SQLite optimization.');
     const before=this.sqliteMetrics().databaseSizeBytes;
     this.db.exec('VACUUM');
-    try{this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');}catch{}
+    try{this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');}catch{ /* intentionally empty */ }
     const after=this.sqliteMetrics().databaseSizeBytes;
     this.audit(userId,'STORAGE_DATABASE_VACUUM','storage','sqlite',{beforeBytes:before,afterBytes:after});
     return {beforeBytes:before,afterBytes:after};

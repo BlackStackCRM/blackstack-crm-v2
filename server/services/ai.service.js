@@ -211,7 +211,7 @@ Provide exactly 3 actionable recommendations in JSON format:
     try {
       const match = text.match(/\{[\s\S]*\}/);
       if (match) return JSON.parse(match[0]);
-    } catch {}
+    } catch { /* intentionally empty */ }
     return { recommendations: [] };
   }
 

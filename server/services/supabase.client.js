@@ -30,9 +30,6 @@ function supabaseCreateClient() {
   });
 }
 
-/** Total seconds to keep retry logs before compaction (default 7 days). */
-const RETRY_LOG_TTL_SECONDS = Number(process.env.SUPABASE_SYNC_TTL || 7 * 24 * 3600);
-
 /**
  * Deep-equals a Supabase error body for retry decisions.
  *
@@ -46,41 +43,6 @@ function isRetryableSupabaseError(err) {
   const code = err && err.code ? String(err.code) : '';
   const msg = String(body);
   return /^400$/.test(code) || /rate.*limit/i.test(code) || /too many requests/i.test(msg) || /429/.test(msg);
-}
-
-/** Build the upsert mapping for a Cloud agency row (idempotent on `id`). */
-function cloudAgencyUpsertMap(agency) {
-  return {
-    id: agency.id,
-    agency_code: agency.agency_code,
-    name: agency.name,
-    legal_name: agency.legal_name,
-    contact_name: agency.contact_name,
-    contact_email: agency.contact_email,
-    contact_phone: agency.contact_phone,
-    address: agency.address,
-    city: agency.city,
-    state: agency.state,
-    country: agency.country,
-    pincode: agency.pincode,
-    notes: agency.notes,
-    status: agency.status,
-    is_active: agency.is_active,
-    activated_at: agency.activated_at,
-    suspended_at: agency.suspended_at,
-    suspended_reason: agency.suspended_reason,
-    created_by: agency.created_by,
-    created_at: agency.created_at,
-    updated_at: agency.updated_at,
-    provider_company_id: agency.provider_company_id,
-    cloud_sync_status_id: agency.cloud_sync_status_id,
-    cloud_sync_log_id: agency.cloud_sync_log_id,
-  };
-}
-
-/** Extract a map of cloud_sync status values to match a local agency. */
-function cloudSyncStatusValues(status) {
-  return { status };
 }
 
 module.exports = {

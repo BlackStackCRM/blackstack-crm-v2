@@ -103,7 +103,6 @@ async function request(method, endpoint, data = null, options = {}) {
     // Support two response shapes:
     //  1. { success: true, data: ... }  (auth, dashboard, etc)
     //  2. { items, total } or raw object (inventory, CRUD endpoints) — treat 2xx as success
-    const isSuccess = result.success === true || (response.ok && result.success !== false);
     if (!response.ok || (result.success === false && !response.ok)) {
       const error = new Error(result.error?.message || 'Request failed');
       error.status = response.status;

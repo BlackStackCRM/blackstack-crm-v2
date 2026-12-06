@@ -15,7 +15,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { getUserDataRoot, paths, getDatabasePath } = require('../config/userDataPath');
+const { getUserDataRoot, getDatabasePath } = require('../config/userDataPath');
 const { createBackup, verifyBackup, dirSize } = require('./backupService');
 const { APP_VERSION } = require('../version');
 

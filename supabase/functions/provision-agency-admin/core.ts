@@ -1,0 +1,270 @@
+// Trusted provisioning core for provision-agency-admin.
+// ----------------------------------------------------------------------------
+// Caller authentication is the SUPABASE AUTH ACCESS TOKEN (verified by the
+// entry via admin.auth.getUser). Identity, role, active status and permissions
+// are resolved from TRUSTED Supabase data (mother_company_admins / profiles),
+// NEVER from client-supplied claims. The service-role key lives only in the
+// Edge Function.
+//
+// Authorization (fail-closed, in order):
+//   1. Bearer token is a valid Supabase Auth access token (entry verifies).
+//   2. Caller identity = the token's subject (server-side, unforgeable).
+//   3. Caller is ACTIVE: an active mother_company_admins row (platform) OR an
+//      active profiles row (agency / sub_agency / customer_tenant).
+//   4. Caller holds the required permission / hierarchy for the action.
+//   5. Only then is any privileged Auth write performed (service role).
+//
+// No credential, token, or temporary password is ever logged or returned.
+
+export const ADMINS_MANAGE_PERMISSION = 'mother_company.agencies.admins.manage';
+export const AGENCIES_CREATE_PERMISSION = 'mother_company.agencies.create';
+
+const STATUS_BY_CODE: Record<string, number> = {
+  UNAUTHORIZED: 401, UNVERIFIED_EMAIL: 403, FORBIDDEN: 403, HIERARCHY_FORBIDDEN: 403,
+  AMBIGUOUS_IDENTITY: 409, CONFLICT: 409, NOT_FOUND: 404, PARENT_NOT_FOUND: 404,
+  VALIDATION_ERROR: 400, WEAK_PASSWORD: 400,
+  SUPABASE_AUTH_LOOKUP_FAILED: 502, SUPABASE_AUTH_CREATE_FAILED: 502,
+  SUPABASE_AUTH_LINK_FAILED: 502, SUPABASE_AUTH_INVALID_RESPONSE: 502,
+  SUPABASE_AUTH_ROLLBACK_FAILED: 502, ACCOUNT_WRITE_FAILED: 502, PROFILE_WRITE_FAILED: 502,
+};
+const MESSAGE_BY_CODE: Record<string, string> = {
+  UNAUTHORIZED: 'Invalid caller identity.',
+  UNVERIFIED_EMAIL: 'This account email is not verified.',
+  FORBIDDEN: 'You do not have permission for this action.',
+  HIERARCHY_FORBIDDEN: 'You do not have permission to create this account level.',
+  AMBIGUOUS_IDENTITY: 'Multiple Supabase identities match this account.',
+  CONFLICT: 'That Supabase account cannot be used for this account.',
+  NOT_FOUND: 'Account not found.',
+  PARENT_NOT_FOUND: 'Parent agency not found.',
+  VALIDATION_ERROR: 'email and password are required.',
+  WEAK_PASSWORD: 'Password must be at least 10 characters.',
+  SUPABASE_AUTH_LOOKUP_FAILED: 'Could not verify the Supabase Auth account.',
+  SUPABASE_AUTH_CREATE_FAILED: 'Could not create the Supabase Auth account.',
+  SUPABASE_AUTH_LINK_FAILED: 'Could not link the existing Supabase Auth account.',
+  SUPABASE_AUTH_INVALID_RESPONSE: 'Supabase Auth returned no user identity.',
+  SUPABASE_AUTH_ROLLBACK_FAILED: 'Could not roll back the Auth identity.',
+  ACCOUNT_WRITE_FAILED: 'Could not persist the account record.',
+  PROFILE_WRITE_FAILED: 'Could not persist the profile record.',
+};
+function fail(code: string) {
+  return { status: STATUS_BY_CODE[code] || 502, body: { error: { code, message: MESSAGE_BY_CODE[code] || 'Request failed.' } } };
+}
+
+/**
+ * Resolve the caller from the VERIFIED Supabase Auth subject. Returns trusted
+ * role / permissions / agency scope from Supabase tables only.
+ */
+export async function resolveCaller(admin, caller) {
+  const sub = String((caller && caller.sub) || '').trim();
+  if (!sub) return { ok: false, code: 'UNAUTHORIZED' };
+
+  const { data: mc, error: mcErr } = await admin
+    .from('mother_company_admins').select('permissions, is_active').eq('user_id', sub).maybeSingle();
+  if (mcErr) return { ok: false, code: 'SUPABASE_AUTH_LOOKUP_FAILED' };
+  if (mc) {
+    if (mc.is_active === false) return { ok: false, code: 'FORBIDDEN' };
+    const permissions: string[] = Array.isArray(mc.permissions) ? mc.permissions : [];
+    return { ok: true, sub, role: 'platform', permissions, agencyId: null };
+  }
+
+  const { data: prof, error: pErr } = await admin
+    .from('profiles').select('role, agency_id, is_active').eq('user_id', sub).maybeSingle();
+  if (pErr) return { ok: false, code: 'SUPABASE_AUTH_LOOKUP_FAILED' };
+  if (!prof || prof.is_active === false) return { ok: false, code: 'FORBIDDEN' };
+  const role = String(prof.role || '').toLowerCase();
+  if (!role) return { ok: false, code: 'FORBIDDEN' };
+  return { ok: true, sub, role, permissions: [], agencyId: prof.agency_id || null };
+}
+
+/**
+ * Full provisioning flow. `admin` is the service-role client; `caller` is the
+ * verified Supabase identity ({ sub, email, app_metadata }); `body` is the body.
+ */
+export async function handleProvision({ admin, caller, body }: any) {
+  const rc = await resolveCaller(admin, caller);
+  if (!rc.ok) return fail(rc.code);
+
+  const b = body || {};
+
+  if (['create_agency', 'create_sub_agency', 'create_customer'].includes(b.action)) {
+    return handleAccountProvision({ admin, caller: rc, body });
+  }
+
+  // Rollback action (best-effort orphan cleanup); still requires platform admin.
+  if (b.action === 'rollback') {
+    if (rc.role !== 'platform') return fail('FORBIDDEN');
+    const uid = String(b.userId || '').trim();
+    if (!uid) return fail('VALIDATION_ERROR');
+    const { error } = await admin.auth.admin.deleteUser(uid);
+    if (error && error.code !== 'user_not_found') return fail('SUPABASE_AUTH_ROLLBACK_FAILED');
+    return { status: 200, body: { ok: true } };
+  }
+
+  // Legacy "assign agency administrator" flow (platform only).
+  if (rc.role !== 'platform') return fail('FORBIDDEN');
+  const perms = rc.permissions || [];
+  if (!perms.includes('*') && !perms.includes(ADMINS_MANAGE_PERMISSION)) return fail('FORBIDDEN');
+
+  const email = String(b.email || '').trim().toLowerCase();
+  const password = String(b.password || '');
+  const agencyId = String(b.agencyId || '').trim();
+  if (!email || !password || !agencyId) return fail('VALIDATION_ERROR');
+  if (password.length < 10) return fail('WEAK_PASSWORD');
+
+  const { data: agency, error: agencyErr } = await admin
+    .from('agencies').select('id, agency_code').eq('id', agencyId).maybeSingle();
+  if (agencyErr) return { status: 502, body: { error: { code: 'AGENCY_LOOKUP_FAILED', message: 'Could not verify the agency.' } } };
+  if (!agency) return fail('NOT_FOUND');
+
+  let user: any = null;
+  for (let page = 1; page <= 100; page += 1) {
+    const { data, error } = await admin.auth.admin.listUsers({ page, perPage: 1000 });
+    if (error) return fail('SUPABASE_AUTH_LOOKUP_FAILED');
+    const users = (data && data.users) || [];
+    user = users.find((u: any) => String(u.email || '').trim().toLowerCase() === email) || null;
+    if (user || users.length < 1000) break;
+  }
+
+  let created = false;
+  const currentRole = String((user && user.app_metadata && user.app_metadata.role) || '').toLowerCase();
+  const currentAgency = user && user.app_metadata ? user.app_metadata.agency_id : undefined;
+  if (user && currentRole && !['agency', 'agency_admin'].includes(currentRole)) return fail('CONFLICT');
+  if (user && currentAgency && currentAgency !== agencyId) return fail('CONFLICT');
+
+  if (!user) {
+    const { data, error } = await admin.auth.admin.createUser({
+      email, password, email_confirm: true,
+      app_metadata: { role: 'agency', agency_id: agencyId },
+    });
+    if (error) return fail('SUPABASE_AUTH_CREATE_FAILED');
+    user = data && data.user;
+    created = true;
+  }
+  if (!user || !user.id) return fail('SUPABASE_AUTH_INVALID_RESPONSE');
+
+  return { status: 200, body: { user: { id: user.id, email: user.email }, created } };
+}
+
+/**
+ * Four-level cloud provisioning. `caller` is the trusted resolved caller
+ * ({ sub, role, permissions, agencyId }) from resolveCaller().
+ */
+export async function handleAccountProvision({ admin, caller, body }: any) {
+  const b = body || {};
+  const action = String(b.action || '');
+  const role = String(caller.role || '').toLowerCase();
+  const callerSub = String(caller.sub || '').trim();
+  const callerAgency = caller.agencyId || null;
+  const perms: string[] = Array.isArray(caller.permissions) ? caller.permissions : [];
+
+  // Caller active status + role were already verified in resolveCaller().
+
+  // Hierarchy + permission authorization (trusted role/perms only).
+  let parentAgencyId: string | null = null;
+  let newRole = '';
+  const providerCompanyId = 'default';
+  if (action === 'create_agency') {
+    if (role !== 'platform') return fail('HIERARCHY_FORBIDDEN');
+    if (!perms.includes('*') && !perms.includes(AGENCIES_CREATE_PERMISSION)) return fail('HIERARCHY_FORBIDDEN');
+    newRole = 'agency';
+  } else if (action === 'create_sub_agency') {
+    if (role !== 'agency' || !callerAgency) return fail('HIERARCHY_FORBIDDEN');
+    parentAgencyId = callerAgency;
+    newRole = 'sub_agency';
+  } else if (action === 'create_customer') {
+    if (!['agency', 'sub_agency'].includes(role) || !callerAgency) return fail('HIERARCHY_FORBIDDEN');
+    parentAgencyId = callerAgency;
+    newRole = 'customer_tenant';
+  } else {
+    return fail('VALIDATION_ERROR');
+  }
+
+  const email = String(b.email || '').trim().toLowerCase();
+  const password = String(b.password || '');
+  const fullName = String(b.full_name || b.fullName || '').trim();
+  if (!email || !password) return fail('VALIDATION_ERROR');
+  if (password.length < 10) return fail('WEAK_PASSWORD');
+
+  // Find existing Auth identity by email (service role).
+  let user: any = null;
+  for (let page = 1; page <= 100; page += 1) {
+    const { data, error } = await admin.auth.admin.listUsers({ page, perPage: 1000 });
+    if (error) return fail('SUPABASE_AUTH_LOOKUP_FAILED');
+    const users = (data && data.users) || [];
+    user = users.find((u: any) => String(u.email || '').trim().toLowerCase() === email) || null;
+    if (user || users.length < 1000) break;
+  }
+
+  let created = false;
+  if (user) {
+    // DUPLICATE-EMAIL SAFETY: never silently attach or take over an existing
+    // identity. The existing account must be DEMONSTRABLY the intended account
+    // (same role AND same parent/provider). Otherwise 409 without any change.
+    const { data: prof } = await admin
+      .from('profiles').select('role, agency_id').eq('user_id', user.id).maybeSingle();
+    const existingRole = String((prof && prof.role) || (user.app_metadata && user.app_metadata.role) || '').toLowerCase();
+    const existingParent = (prof && prof.agency_id) || (user.app_metadata && user.app_metadata.parent_agency_id) || null;
+    const existingProvider = (user.app_metadata && user.app_metadata.provider_company_id) || 'default';
+
+    const sameAccount = existingRole === newRole
+      && String(existingParent || '') === String(parentAgencyId || '')
+      && String(existingProvider || 'default') === providerCompanyId;
+    if (!sameAccount) return fail('CONFLICT');
+
+    // Idempotent retry of the SAME intended account: do NOT change the password
+    // or reassign anything; return the existing identity.
+    return {
+      status: 200,
+      body: {
+        user: { id: user.id, email: user.email },
+        account: { id: newRole === 'customer_tenant' ? null : user.id, role: newRole, parent_agency_id: parentAgencyId, provider_company_id: providerCompanyId },
+        created: false,
+      },
+    };
+  }
+
+  // Create the Auth identity (service role). Password is set ONLY on create.
+  const appMeta = { role: newRole, provider_company_id: providerCompanyId, parent_agency_id: parentAgencyId };
+  const { data, error } = await admin.auth.admin.createUser({ email, password, email_confirm: true, app_metadata: appMeta });
+  if (error) return fail('SUPABASE_AUTH_CREATE_FAILED');
+  user = data && data.user;
+  created = true;
+  if (!user || !user.id) return fail('SUPABASE_AUTH_INVALID_RESPONSE');
+
+  // Persist cloud account + profile. Roll back the Auth identity on failure.
+  let accountId: string | null = null;
+  let failureCode: string | null = null;
+  try {
+    if (newRole === 'agency' || newRole === 'sub_agency') {
+      accountId = user.id;
+      const { error: accErr } = await admin.from('agencies').upsert({
+        id: user.id, name: b.name || fullName || email.split('@')[0],
+        provider_company_id: providerCompanyId, parent_agency_id: parentAgencyId, status: 'ACTIVE',
+      });
+      if (accErr) failureCode = 'ACCOUNT_WRITE_FAILED';
+    }
+    if (!failureCode) {
+      const { error: profErr } = await admin.from('profiles').upsert({
+        user_id: user.id, username: email.split('@')[0], role: newRole,
+        agency_id: parentAgencyId, is_active: true, must_change_password: true,
+      });
+      if (profErr) failureCode = 'PROFILE_WRITE_FAILED';
+    }
+  } catch (e) {
+    failureCode = 'ACCOUNT_WRITE_FAILED';
+  }
+
+  if (failureCode) {
+    try { await admin.auth.admin.deleteUser(user.id); } catch { /* ignore */ }
+    return fail(failureCode);
+  }
+
+  return {
+    status: 200,
+    body: {
+      user: { id: user.id, email: user.email },
+      account: { id: accountId, role: newRole, parent_agency_id: parentAgencyId, provider_company_id: providerCompanyId },
+      created,
+    },
+  };
+}

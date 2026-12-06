@@ -78,6 +78,15 @@ function accessors(conn) {
  */
 function ensureMotherCompanyAdmin(conn, opts = {}) {
   const log = opts.log || console;
+  // PHASE 1F: platform identity is proven by the authenticated Supabase UUID,
+  // never by email alone. Refuse to grant the platform mirror to a Supabase
+  // identity that is not the Mother Company's verified UUID. (Legacy bootstrap
+  // with no supabaseUserId — e.g. seed — remains allowed.)
+  if (opts.supabaseUserId && isUuid(opts.supabaseUserId)
+      && opts.supabaseUserId !== MOTHER_COMPANY.defaultSupabaseUserId) {
+    log.warn && log.warn('[bootstrap] refusing platform mirror for non-Mother-Company Supabase id');
+    return { ok: false, reason: 'NOT_PLATFORM_ADMIN' };
+  }
   const { get, run } = accessors(conn);
   const mc = MOTHER_COMPANY;
 

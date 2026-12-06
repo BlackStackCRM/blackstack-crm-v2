@@ -86,7 +86,7 @@ window.PageModules.tasks = {
       const res = await API.get('/tasks', params);
       this.data = res?.data?.items || res?.items || res?.data || res || [];
       this.renderBoard();
-    } catch { ErrorState.render(container, () => this.load()); }
+    } catch { ErrorState.render(board, () => this.load()); }
   },
 renderBoard() {
     const board = document.getElementById('task-board');

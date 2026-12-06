@@ -248,9 +248,6 @@
     `;
   }
 
-  // Alias for backward compatibility
-  const renderNavItem = renderCard;
-
   // ─── Handle card click: route to master, transaction, or report ─────────────
   function handleCardClick(key) {
     const config = CARD_CONFIG[key];
@@ -277,9 +274,6 @@
       }));
     }
   }
-
-  // Alias for backward compatibility
-  const handleNavItemClick = handleCardClick;
 
   // ─── Fetch inventory data from API ───────────────────────────────────────────
   async function fetchData(apiPath) {

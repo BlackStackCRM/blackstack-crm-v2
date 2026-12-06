@@ -1,4 +1,4 @@
-const { formatCurrency: formatCurrencyUtil, validateCurrency } = require('../utils/currency');
+const { formatCurrency: formatCurrencyUtil } = require('../utils/currency');
 
 class BaseModel {
   static tableName = '';

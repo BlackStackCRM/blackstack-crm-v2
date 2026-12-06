@@ -264,7 +264,6 @@ class InventoryService {
     this.validator.validateVoucher(payload, companyId);
 
     const voucherNumber = this.generateVoucherNumber(companyId, payload.voucher_type);
-    const now = new Date().toISOString();
 
     return this.conn.transaction(() => {
       const header = this.repo.createVoucherHeader({

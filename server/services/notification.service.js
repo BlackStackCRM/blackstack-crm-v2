@@ -2,6 +2,7 @@ const { getConn } = require('../utils/db');
 const { generateId } = require('../utils/generateId');
 const { NotificationRepository } = require('../repositories/notification.repository');
 const { WorkflowExecutorService } = require('./workflow-executor.service');
+const { resolveIdentity } = require('../utils/identity');
 
 class NotificationService {
   constructor() {
@@ -11,13 +12,14 @@ class NotificationService {
   }
 
   async create(companyId, data) {
-    if (!data.user_id) return { skipped: true, reason: 'No user_id' };
+    const { userId, supabaseUserId } = resolveIdentity(this.conn, data.user_id);
+    if (!userId && !supabaseUserId) return { skipped: true, reason: 'No user_id' };
     const id = data.id || generateId('notif');
     const now = new Date().toISOString();
     this.conn.run(`
-      INSERT INTO notifications (id, company_id, user_id, type, title, message, entity_type, entity_id, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, [id, companyId, data.user_id, data.type || 'system', data.title, data.message || null, data.entity_type || null, data.entity_id || null, now]);
+      INSERT INTO notifications (id, company_id, user_id, supabase_user_id, type, title, message, entity_type, entity_id, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, [id, companyId, userId, supabaseUserId, data.type || 'system', data.title, data.message || null, data.entity_type || null, data.entity_id || null, now]);
     return { id, ...data, created_at: now };
   }
 

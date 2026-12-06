@@ -16,7 +16,7 @@
  * floating-point errors. 1 rupee = 100 paise.
  */
 
-const { NotFoundError, ValidationError, AppError } = require('../utils/errors');
+const { NotFoundError, ValidationError } = require('../utils/errors');
 const { generateId } = require('../utils/generateId');
 
 /**

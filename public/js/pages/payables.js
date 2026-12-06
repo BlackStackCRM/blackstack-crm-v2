@@ -92,7 +92,7 @@ window.PageModules.payables = {
         this.summaryCard('0-30 days', this.fmt(aging?.aging_0_30 || aging?.d0_30), 'calendar_month', 'bg-yellow-100 text-yellow-700'),
         this.summaryCard('31-60 days', this.fmt(aging?.aging_31_60 || aging?.d31_60), 'calendar_month', 'bg-orange-100 text-orange-700'),
       ].join('');
-    } catch {}
+    } catch { /* intentionally empty */ }
   },
 
   summaryCard(label, value, icon, colorClass) {

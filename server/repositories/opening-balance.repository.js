@@ -63,8 +63,6 @@ class OpeningBalanceRepository {
 
   updateStatus(openingBalanceId, status, userId) {
     const now = new Date().toISOString();
-    const field = status.toLowerCase() + '_at';
-    const byField = status.toLowerCase() + '_by';
     // Only set timestamp/by fields for FINALIZED and POSTED
     if (status === 'FINALIZED') {
       this.conn.prepare(`

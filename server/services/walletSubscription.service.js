@@ -1,5 +1,4 @@
 const crypto = require('crypto');
-const { resolveCaller } = require('./rbac.service');
 const { AuthorizationError, NotFoundError, ValidationError, AppError } = require('../utils/errors');
 
 const id = (prefix) => `${prefix}_${crypto.randomUUID()}`;
@@ -32,45 +31,50 @@ const moneyMinor = (value, allowZero = false) => {
 class WalletSubscriptionService {
   constructor(db) { this.db = db; }
 
-  caller(userId) {
-    const caller = resolveCaller(this.db, { userId });
-    if (!caller) throw new AuthorizationError('An active account is required.');
+  caller(identity) {
+    // PHASE 1N-A: authorization identity comes ONLY from the validated
+    // Supabase-backed JWT claims (Phase 1G). The local account-table fallback
+    // (resolveCaller with a bare userId) is removed. For non-platform roles the
+    // cloud wallet scope (Phase 1N-A) must also be present and valid.
+    const session = (identity && typeof identity === 'object' && identity.hierarchyRole !== undefined)
+      ? identity
+      : null;
+    if (!session) throw new AuthorizationError('An active account is required.');
+    const caller = {
+      role: session.hierarchyRole,
+      localUserId: session.userId || session.user_id,
+      localCompanyId: session.companyId || session.company_id,
+      localAgencyId: session.agencyId || session.agency_id,
+      walletScope: session.walletScope || null,
+    };
+    if (caller.role !== 'platform' && (!caller.walletScope || !caller.walletScope.ok)) {
+      throw new AuthorizationError('Supabase wallet scope unavailable.');
+    }
     return caller;
   }
 
-  agencyScope(agencyId) {
-    if (!agencyId) return [];
-    const ids = new Set([agencyId]);
-    const queue = [agencyId];
-    while (queue.length) {
-      const children = this.db.all('SELECT child_agency_id AS id FROM agency_parent_relationships WHERE parent_agency_id=?', [queue.shift()]);
-      for (const row of children) if (row.id && !ids.has(row.id)) { ids.add(row.id); queue.push(row.id); }
+  agencyScope(agencyId, caller) {
+    if (caller && caller.walletScope && caller.walletScope.ok) {
+      return [...(caller.walletScope.visibleAgencyIds || [])];
     }
-    return [...ids];
+    // Fail closed: no local hierarchy traversal fallback.
+    return [];
   }
 
-  accountInfo(companyId) {
-    const company = this.db.get('SELECT id, name, status FROM companies WHERE id=?', [companyId]);
-    if (!company) throw new NotFoundError('Account', companyId);
-    const agency = this.db.get('SELECT id, name FROM agencies WHERE company_id=? LIMIT 1', [companyId]);
-    if (agency) {
-      const parent = this.db.get('SELECT parent_agency_id FROM agency_parent_relationships WHERE child_agency_id=?', [agency.id]);
-      return { ...company, type: parent ? 'sub_agency' : 'agency', agencyId: agency.id };
+  accountInfo(companyId, caller) {
+    if (!caller || !caller.walletScope || !caller.walletScope.ok) {
+      throw new AuthorizationError('Supabase wallet scope unavailable.');
     }
-    const customer = this.db.get('SELECT agency_id FROM customer_tenant_agencies WHERE company_id=?', [companyId]);
-    return { ...company, type: 'customer_tenant', agencyId: customer && customer.agency_id };
+    const info = caller.walletScope.accountInfoMap.get(companyId);
+    if (!info) throw new NotFoundError('Account', companyId);
+    return info;
   }
 
   accessibleCompanyIds(caller) {
-    if (caller.role === 'platform') return this.db.all('SELECT id FROM companies').map((r) => r.id);
-    const own = caller.localCompanyId ? [caller.localCompanyId] : [];
-    if (!['agency', 'sub_agency'].includes(caller.role)) return own;
-    const agencyIds = this.agencyScope(caller.localAgencyId);
-    if (!agencyIds.length) return own;
-    const placeholders = agencyIds.map(() => '?').join(',');
-    const childCompanies = this.db.all(`SELECT company_id AS id FROM agencies WHERE id IN (${placeholders})`, agencyIds).map((r) => r.id);
-    const customerCompanies = this.db.all(`SELECT company_id AS id FROM customer_tenant_agencies WHERE agency_id IN (${placeholders})`, agencyIds).map((r) => r.id);
-    return [...new Set([...own, ...childCompanies, ...customerCompanies])];
+    if (!caller || !caller.walletScope || !caller.walletScope.ok) {
+      throw new AuthorizationError('Supabase wallet scope unavailable.');
+    }
+    return [...(caller.walletScope.accessibleCompanyIds || [])];
   }
 
   assertCanSee(caller, companyId) {
@@ -93,7 +97,7 @@ class WalletSubscriptionService {
     ids.forEach((companyId) => this.ensureWallet(companyId));
     const marks = ids.map(() => '?').join(',');
     const wallets = this.db.all(`SELECT w.company_id, c.name AS account_name, w.balance_minor, w.currency, w.updated_at FROM wallets w JOIN companies c ON c.id=w.company_id WHERE w.company_id IN (${marks}) ORDER BY c.name`, ids)
-      .map((w) => ({ ...w, ...this.accountInfo(w.company_id), balance: w.balance_minor / 100 }));
+      .map((w) => ({ ...w, ...this.accountInfo(w.company_id, caller), balance: w.balance_minor / 100 }));
     const transactions = this.db.all(`SELECT * FROM wallet_transactions WHERE receiver_company_id IN (${marks}) OR sender_company_id IN (${marks}) ORDER BY created_at DESC`, [...ids, ...ids]);
     return { wallets, transactions: transactions.map((t) => ({ ...t, amount: t.amount_minor / 100, senderPreviousBalance: t.sender_previous_minor == null ? null : t.sender_previous_minor / 100, senderUpdatedBalance: t.sender_updated_minor == null ? null : t.sender_updated_minor / 100, receiverPreviousBalance: t.receiver_previous_minor / 100, receiverUpdatedBalance: t.receiver_updated_minor / 100 })) };
   }
@@ -103,14 +107,14 @@ class WalletSubscriptionService {
     this.assertCanSee(caller, companyId);
     const wallet = this.ensureWallet(companyId);
     const transactions = this.db.all('SELECT * FROM wallet_transactions WHERE receiver_company_id=? OR sender_company_id=? ORDER BY created_at DESC', [companyId, companyId]);
-    return { wallet: { ...wallet, ...this.accountInfo(companyId), balance: wallet.balance_minor / 100 }, transactions: transactions.map((t) => ({ ...t, amount: t.amount_minor / 100 })) };
+    return { wallet: { ...wallet, ...this.accountInfo(companyId, caller), balance: wallet.balance_minor / 100 }, transactions: transactions.map((t) => ({ ...t, amount: t.amount_minor / 100 })) };
   }
 
   credit(userId, targetCompanyId, amount, idempotencyKey, description) {
     const caller = this.caller(userId);
     if (!idempotencyKey || String(idempotencyKey).length > 160) throw new ValidationError('A valid Idempotency-Key header is required.');
     const amountMinor = moneyMinor(amount);
-    const target = this.accountInfo(targetCompanyId);
+    const target = this.accountInfo(targetCompanyId, caller);
     const key = String(idempotencyKey);
     const requestHash = hash({ actor: caller.localUserId, targetCompanyId, amountMinor, description: description || '' });
     const existing = this.db.get('SELECT * FROM wallet_transactions WHERE idempotency_key=?', [key]);
@@ -253,14 +257,14 @@ class WalletSubscriptionService {
   ownPlans(userId) {
     const caller = this.caller(userId);
     if (caller.role === 'platform') return this.db.all('SELECT * FROM subscription_plans WHERE active=1 ORDER BY account_type,price_minor,name');
-    const account = this.accountInfo(caller.localCompanyId);
+    const account = this.accountInfo(caller.localCompanyId, caller);
     return this.db.all('SELECT * FROM subscription_plans WHERE active=1 AND account_type=? ORDER BY price_minor,name', [account.type]);
   }
 
   createOwnPendingSubscription(userId, planId) {
     const caller = this.caller(userId);
     const companyId = caller.localCompanyId;
-    const account = this.accountInfo(companyId);
+    const account = this.accountInfo(companyId, caller);
     const plan = this.db.get('SELECT * FROM subscription_plans WHERE id=? AND active=1', [planId]);
     if (!plan || plan.account_type !== account.type) throw new NotFoundError('Available subscription plan', planId);
     const existing = this.db.get("SELECT * FROM subscriptions WHERE company_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1", [companyId]);
@@ -296,7 +300,7 @@ class WalletSubscriptionService {
   assignSubscription(userId, companyId, body) {
     const caller = this.caller(userId);
     if (caller.role !== 'platform') throw new AuthorizationError('Mother Company access required.');
-    const account = this.accountInfo(companyId);
+    const account = this.accountInfo(companyId, caller);
     const current = this.db.get("SELECT id,end_date,expires_at,status FROM subscriptions WHERE company_id=? AND status='ACTIVE' ORDER BY created_at DESC,rowid DESC LIMIT 1", [companyId]);
     if (current && new Date(current.end_date || current.expires_at).getTime() >= Date.now()) {
       throw new ValidationError('An active subscription already exists for this account.');

@@ -745,7 +745,7 @@ window.PageModules['customer-bills'] = {
         ? `<div><p class="font-body-md text-body-md text-on-surface">No bills found</p><p class="font-body-sm text-body-sm text-on-surface-variant mt-1">No customer bills match the current filters. Try adjusting or clearing the filters.</p><button data-clear-filters class="mt-3 px-4 py-2 rounded-lg bg-secondary text-on-secondary hover:bg-secondary/90 font-label-md text-sm">Clear Filters</button></div>`
         : 'No customer bills found',
       onRowClick: (r) => { window.location.hash = `#customer-bills/${r.id}`; },
-      rowActions: (r, index) => this.openRowMenu(r, index),
+      rowActions: (r, index, e) => this.openRowMenu(r, index, e),
     });
 
     // Sync checkbox selection state from this.selectedIds
@@ -785,7 +785,7 @@ window.PageModules['customer-bills'] = {
 
   /* ═══ Row Actions (three-dot menu) ═══ */
 
-  openRowMenu(row, index) {
+  openRowMenu(row, index, event) {
     // Remove any existing menu
     document.getElementById('cb-row-menu')?.remove();
     const s = row.status;
@@ -856,21 +856,21 @@ window.PageModules['customer-bills'] = {
     try {
       const res = await API.get('/customer-bills/number/preview');
       previewNumber = res?.data?.billNumber || res?.data?.bill_number || '';
-    } catch {}
+    } catch { /* intentionally empty */ }
 
     // Load customers for selector
     let customers = [];
     try {
       const res = await API.get('/contacts');
       customers = (res?.items || res || []).map(c => ({ ...c, first_name: c.first_name || c.firstName, last_name: c.last_name || c.lastName, organization_name: c.organization_name || c.organizationName }));
-    } catch {}
+    } catch { /* intentionally empty */ }
 
     // Load chart of accounts for GL account selector
     let glAccounts = [];
     try {
       const res = await API.get('/accounting/accounts');
       glAccounts = res?.items || res || [];
-    } catch {}
+    } catch { /* intentionally empty */ }
 
     const modal = new Modal({
       title: isEdit ? 'Edit Bill ' + (i.bill_number || '') : 'New Customer Bill',
@@ -886,11 +886,6 @@ window.PageModules['customer-bills'] = {
     const customerOptions = customers.map(c =>
       `<option value="${c.id}">${c.first_name || ''} ${c.last_name || ''}${c.organization_name ? ' (' + c.organization_name + ')' : ''}</option>`
     ).join('');
-
-    const glOptions = glAccounts
-      .filter(a => ['INCOME', 'EXPENSE', 'ASSET', 'LIABILITY'].includes(a.type))
-      .map(a => `<option value="${a.id}">${a.code} — ${a.name}</option>`)
-      .join('');
 
     return `
       <form id="cb-form" class="space-y-stack-md">
@@ -1492,9 +1487,8 @@ window.PageModules['customer-bills'] = {
       const res = await API.get('/customer-bills/sales-register', params);
       const data = res?.data || {};
       const items = data.items || [];
-      const total = data.total ?? data.pagination?.total ?? items.length;
 
-      const srTable = new DataTable(container, {
+      new DataTable(container, {
         columns: [
           { key: 'bill_number', label: 'Bill #' },
           { key: 'contact_name', label: 'Customer', render: (v, r) => v || r.contact_name || '—' },
@@ -1604,7 +1598,6 @@ window.PageModules['customer-bills'] = {
   async renderCustomerStatement() {
     const main = document.getElementById('page-container');
     if (!main) return;
-    const cur = this.currentCurrency;
 
     main.innerHTML = `
       <div class="space-y-stack-lg">
@@ -1680,6 +1673,7 @@ window.PageModules['customer-bills'] = {
       const data = res?.data || {};
       const statement = data.statement || [];
       const totals = data.totals || {};
+      const cur = this.currentCurrency;
 
       totalsEl.innerHTML = `
         <div class="bg-surface-container-low rounded-lg p-stack-md text-center">
@@ -1696,7 +1690,7 @@ window.PageModules['customer-bills'] = {
         </div>
       `;
 
-      const csTable = new DataTable(container, {
+      new DataTable(container, {
         columns: [
           { key: 'date', label: 'Date', render: (v) => v || '—' },
           { key: 'reference', label: 'Reference' },
@@ -1719,7 +1713,6 @@ window.PageModules['customer-bills'] = {
   async renderAgingReport() {
     const main = document.getElementById('page-container');
     if (!main) return;
-    const cur = this.currentCurrency;
 
     main.innerHTML = `
       <div class="space-y-stack-lg">
@@ -1772,7 +1765,7 @@ window.PageModules['customer-bills'] = {
       const data = res?.data || {};
       const summary = data.summary || {};
       const items = data.detail || [];
-      const total = data.total || items.length;
+      const cur = this.currentCurrency;
 
       const buckets = [
         { key: 'aging_0_30', label: '0–30 days', value: summary.aging_0_30 || 0 },
@@ -1790,7 +1783,7 @@ window.PageModules['customer-bills'] = {
         </div>
       `).join('');
 
-      const arTable = new DataTable(container, {
+      new DataTable(container, {
         columns: [
           { key: 'billNumber', label: 'Bill #', render: (v, r) => r.billNumber || r.bill_number || '—' },
           { key: 'contact_name', label: 'Customer', render: (v, r) => r.firstName || r.lastName ? [r.firstName, r.lastName].filter(Boolean).join(' ') : (r.contact_name || r.contactName || '—') },
@@ -1848,7 +1841,6 @@ window.PageModules['customer-bills'] = {
     const cust = bill.customer || {};
     const docNumber = this.esc(bill.bill_number || bill.invoice_number || bill.id, '—');
     const status = bill.status || 'DRAFT';
-    const ps = this.paymentStatus(bill);
     const od = this.daysOverdue(bill.due_date);
     const isOverdue = od > 0 && this.num(bill.balance) > 0 && !['PAID', 'CANCELLED', 'VOID', 'DRAFT'].includes(status);
 
@@ -2269,7 +2261,7 @@ window.PageModules['customer-bills'] = {
     const main = document.getElementById('page-container');
     if (!main) return;
 
-    try { history.replaceState({ billCreate: true }, '', window.location.hash); } catch (e) {}
+    try { history.replaceState({ billCreate: true }, '', window.location.hash); } catch (e) { /* intentionally empty */ }
 
     main.innerHTML = `
       <div id="cb-create-root" class="p-6 max-w-none">
@@ -3135,13 +3127,9 @@ window.PageModules['customer-bills'] = {
   _parseFormattedTotal() {
     const el = this._q('#cb-grand-total');
     if (!el) return 0;
-    const raw = el.textContent.replace(/[^\d.\-]/g, '');
+    const raw = el.textContent.replace(/[^\d.-]/g, '');
     return parseFloat(raw) || 0;
   },
-
-  _toCents(n) { return Math.round((n || 0) * 100); },
-  _fromCents(c) { return this._safeRound(c / 100); },
-  _safeRound(n) { return Math.round((n + Number.EPSILON) * 100) / 100; },
 
   /** Calculate GST tax in cents for a given amount_cents and rate, splitting CGST/SGST or IGST */
   _calculateGstCents(amountCents, rate, isInterState) {
@@ -3157,7 +3145,6 @@ window.PageModules['customer-bills'] = {
   /** Sum the tax amounts on taxable additional charges */
   _sumChargeTaxes() {
     const charges = this.createBillState?.additionalCharges || [];
-    const cur = this.currentCurrency;
     let totalCents = 0;
     const supplyState = this.createBillState?.placeOfSupply || this.createBillState?.companyState || '';
     const isInterState = !!supplyState && supplyState !== (this.createBillState?.companyState || '');
@@ -3729,7 +3716,6 @@ window.PageModules['customer-bills'] = {
   _openProductSearch(lineIdx) {
     const overlay = this._q('#cb-product-search');
     const input = this._q('#cb-product-search-input');
-    const results = this._q('#cb-product-results');
     if (!overlay) return;
     overlay.classList.remove('hidden');
     input.value = '';

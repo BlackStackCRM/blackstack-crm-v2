@@ -193,7 +193,6 @@ class AccountGroupService {
                         repo.getChildAccountCount(id, companyId) > 0;
 
     const updates = {};
-    const setFields = ['name', 'description'];
 
     // Code can be changed if no children
     if (data.code !== undefined) {

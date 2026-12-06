@@ -72,7 +72,6 @@ window.PageModules.notes = {
 
   renderCard(n) {
     const relatedColors = { contact: 'bg-blue-100 text-blue-700', organization: 'bg-purple-100 text-purple-700', deal: 'bg-green-100 text-green-700', none: '' };
-    const relatedLabels = { contact: 'Contact', organization: 'Organization', deal: 'Deal' };
     let relatedBadge = '<span></span>';
     if (n.contact_id) {
       relatedBadge = `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full ${relatedColors.contact}"><span class="material-symbols-outlined text-[12px]">link</span>Contact: ${n.related_contact_name || ''}</span>`;

@@ -91,7 +91,6 @@ async function migrate() {
 
     // 4. Hard guardrail: never grant mother_company.* to customer_tenant or
     //    sub_agency roles.
-    const forbiddenRoles = ['CUSTOMER_TENANT', 'SUB_AGENCY'];
     const forbidden = db.all("SELECT id FROM roles WHERE code IN (?, ?)", [
       'CUSTOMER_TENANT',
       'SUB_AGENCY',

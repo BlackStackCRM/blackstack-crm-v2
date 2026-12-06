@@ -117,14 +117,14 @@ class Topbar {
           <p class="font-body-sm text-body-sm text-on-surface-variant mt-1">${new Date(n.createdAt).toLocaleString()}</p>
         </div>
       `).join('');
-    } catch {}
+    } catch { /* intentionally empty */ }
   }
 
   async markAllRead() {
     try {
       await API.post('/notifications/mark-all-read');
       this.loadNotifications();
-    } catch {}
+    } catch { /* intentionally empty */ }
   }
 
   attachEvents() {

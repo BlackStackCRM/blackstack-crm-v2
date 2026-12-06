@@ -1050,7 +1050,7 @@ window.PageModules.chartOfAccounts = {
               }
             }
           }
-        } catch {}
+        } catch { /* intentionally empty */ }
       });
     }
 
@@ -1073,7 +1073,7 @@ window.PageModules.chartOfAccounts = {
             await API.put("/accounting/accounts/groups/" + i.id, payload);
             Toast.success("Account group updated");
           } else {
-            const res = await API.post("/accounting/accounts/groups", payload);
+            await API.post("/accounting/accounts/groups", payload);
             Toast.success("Account group created");
             // If Create & Add Another was clicked, reset form and keep modal open
             if (createAnother) {
@@ -1319,7 +1319,6 @@ window.PageModules.chartOfAccounts = {
   },
 
   viewGroup(row) {
-    const self = this;
     const modal = new Modal({
       title: `${row.code} - ${row.name}`,
       size: "lg",

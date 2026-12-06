@@ -1,6 +1,4 @@
 const { AccountingBaseRepository } = require('./accounting-base.repository');
-const { generateId } = require('../utils/generateId');
-const { getPagination } = require('../utils/helpers');
 
 /**
  * ReportingRepository — Step 13: Reports, Analytics & Financi...
@@ -229,7 +227,6 @@ class ReportingRepository extends AccountingBaseRepository {
     const params = [company, 'CUSTOMER'];
 
     // Apply filters using _buildFilters pattern
-    const filtered = this._buildFilters(where, params, options);
 
     if (options.billNumber) {
       where.push('b.bill_number LIKE ?');

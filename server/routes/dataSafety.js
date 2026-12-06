@@ -1,6 +1,6 @@
 const express = require('express');
 const { getVersionInfo } = require('../version');
-const { createBackup, verifyBackup, restoreBackup, rotateBackups, getBackupStatus, listBackupsVerified, safeRestoreBackup } = require('../services/backupService');
+const { createBackup, verifyBackup, rotateBackups, getBackupStatus, listBackupsVerified, safeRestoreBackup } = require('../services/backupService');
 const { getStorageStatus } = require('../services/storageMonitor');
 const { issueDeleteToken, previewDeletion, performDeletion } = require('../services/dataDeletionService');
 const { generateSupportBundle } = require('../services/supportBundle');
@@ -8,8 +8,10 @@ const { UpdateService, getChannel, setChannel, checkSchemaCompatibility, getCurr
 const { authMiddleware } = require('../middleware/auth');
 const { requirePermission } = require('../middleware/rbac');
 const { AuthorizationError } = require('../utils/errors');
-const { getConn } = require('../utils/db');
-const { resolveCaller } = require('../services/rbac.service');
+const { resolveCallerCloud } = require('../services/rbac.service');
+const { getUserAccessToken } = require('../auth/userTokenProvider');
+const { decodeUnsafe } = require('../auth/cloudSession');
+const { getSupabaseUrl, getAnonKey, supabaseCreateClient } = require('../config/supabase');
 
 const router = express.Router();
 
@@ -37,8 +39,27 @@ const requireBackupManagement = [authMiddleware, requirePermission('data_safety.
 const requirePlatformAgencyDataSafety = [
   authMiddleware,
   requirePermission('settings.manage'),
-  (req, res, next) => {
-    const caller = resolveCaller(getConn(), { userId: req.user.userId });
+  async (req, res, next) => {
+    let caller = null;
+    
+    // Cloud-based resolution only — no local fallback
+    if (req.user.hierarchyRole !== undefined && req.user.hierarchyRole !== null) {
+      try {
+        caller = await resolveCallerCloud({
+          getUserAccessToken,
+          createAuthedClient: (t) => supabaseCreateClient(getSupabaseUrl(), getAnonKey(), {
+            global: { headers: { Authorization: `Bearer ${t}` } },
+            auth: { persistSession: false, autoRefreshToken: false },
+          }),
+          decodeToken: decodeUnsafe,
+          timeoutMs: 5000,
+          log: console,
+        });
+      } catch (e) {
+        console.warn('[dataSafety] cloud caller resolution failed:', e.message);
+      }
+    }
+    
     if (!caller || !['platform', 'agency'].includes(caller.role)) {
       throw new AuthorizationError('This whole-database operation is administrator-only');
     }
@@ -46,8 +67,27 @@ const requirePlatformAgencyDataSafety = [
   },
 ];
 
-function isCustomerTenant(req) {
-  return resolveCaller(getConn(), { userId: req.user.userId })?.role === 'customer_tenant';
+async function isCustomerTenant(req) {
+  let caller = null;
+  
+  if (req.user.hierarchyRole !== undefined && req.user.hierarchyRole !== null) {
+    try {
+      caller = await resolveCallerCloud({
+        getUserAccessToken,
+        createAuthedClient: (t) => supabaseCreateClient(getSupabaseUrl(), getAnonKey(), {
+          global: { headers: { Authorization: `Bearer ${t}` } },
+          auth: { persistSession: false, autoRefreshToken: false },
+        }),
+        decodeToken: decodeUnsafe,
+        timeoutMs: 5000,
+        log: console,
+      });
+    } catch (e) {
+      console.warn('[dataSafety] cloud caller resolution failed:', e.message);
+    }
+  }
+  
+  return caller?.role === 'customer_tenant';
 }
 
 /** Central application version — the single UI/updater-facing source. */

@@ -296,7 +296,6 @@ window.PageModules.budgets = {
     try {
       const res = await API.get('/accounting/budgets', { page: this.state.page, limit: this.state.pageSize });
       const items = res?.items || res?.data?.items || [];
-      const total = res?.total || res?.data?.total || items.length;
       container.innerHTML = `
         <table class="w-full">
           <thead class="bg-surface-container-low"><tr>
@@ -608,6 +607,6 @@ window.PageModules.bankAccounts = {
       if (el) el.innerHTML = '<option value="">Select GL account</option>' + accounts.map(a =>
         `<option value="${a.id}" ${a.id === selectedId ? 'selected' : ''}>${a.code} - ${a.name}</option>`
       ).join('');
-    } catch {}
+    } catch { /* intentionally empty */ }
   }
 };

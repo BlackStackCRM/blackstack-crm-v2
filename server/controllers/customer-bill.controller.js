@@ -8,9 +8,8 @@
 const { getConn } = require('../utils/db');
 const { generateId } = require('../utils/generateId');
 const { successResponse, paginatedResponse } = require('../utils/response');
-const { NotFoundError, ValidationError, AppError, ConflictError } = require('../utils/errors');
+const { NotFoundError, ValidationError, AppError } = require('../utils/errors');
 const { CustomerBillService } = require('../services/customer-bill.service');
-const CodeGenerator = require('../services/code-generator.service');
 const { TaxService } = require('../services/tax-calculation-engine');
 const { BillRepository, CreditRuleRepository, FinancialYearRepository } = require('../repositories/billing-cost.repository');
 const { ReceivableRepository } = require('../repositories/receivable.repository');
@@ -204,18 +203,6 @@ class CustomerBillController {
       const page = parseInt(req.query.page) || 1;
       const limit = parseInt(req.query.limit) || 50;
       const offset = (page - 1) * limit;
-
-      const options = {
-        companyId,
-        billType: 'CUSTOMER',
-        status: req.query.status,
-        limit,
-        offset,
-        startDate: req.query.from,
-        endDate: req.query.to,
-        query: req.query.q,
-        contactId: req.query.contact_id,
-      };
 
       // Build a richer query for customer bills with customer name join
       const where = ['bill_type = \'CUSTOMER\'', 'b.company_id = ?'];
@@ -738,9 +725,6 @@ class CustomerBillController {
       const companyId = getCompanyId(req);
       const where = 'company_id = ? AND bill_type = \'CUSTOMER\'';
       const params = [companyId];
-      const statusRow = this.conn.get(`
-        SELECT status, COUNT(*) as cnt FROM bills WHERE ${where} GROUP BY status
-      `, params);
       // statusRow is a single row with first match; use all() instead
       const rows = this.conn.all(`
         SELECT status, COUNT(*) as cnt FROM bills WHERE ${where} GROUP BY status
@@ -1183,35 +1167,35 @@ class CustomerBillController {
   // ── Collection Rules ──
   async listCollectionRules(req, res, next) {
     try {
-      const result = service.listCollectionRules(getCompanyId(req), req.query);
+      const result = this.service.listCollectionRules(getCompanyId(req), req.query);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async getCollectionRule(req, res, next) {
     try {
-      const result = service.getCollectionRule(req.params.id, getCompanyId(req));
+      const result = this.service.getCollectionRule(req.params.id, getCompanyId(req));
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async createCollectionRule(req, res, next) {
     try {
-      const result = service.createCollectionRule(getCompanyId(req), req.body, req.user.userId);
+      const result = this.service.createCollectionRule(getCompanyId(req), req.body, req.user.userId);
       res.status(201).json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async updateCollectionRule(req, res, next) {
     try {
-      const result = service.updateCollectionRule(req.params.id, getCompanyId(req), req.body, req.user.userId);
+      const result = this.service.updateCollectionRule(req.params.id, getCompanyId(req), req.body, req.user.userId);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async deleteCollectionRule(req, res, next) {
     try {
-      const result = service.deleteCollectionRule(req.params.id, getCompanyId(req));
+      const result = this.service.deleteCollectionRule(req.params.id, getCompanyId(req));
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
@@ -1219,14 +1203,14 @@ class CustomerBillController {
   // ── Dunning ──
   async runDunning(req, res, next) {
     try {
-      const result = service.runDunning(getCompanyId(req), req.body.as_of_date);
+      const result = this.service.runDunning(getCompanyId(req), req.body.as_of_date);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async getDunningActions(req, res, next) {
     try {
-      const result = service.listCollectionActions(getCompanyId(req), { ...req.query, action_type: req.query.action_type || 'EMAIL' });
+      const result = this.service.listCollectionActions(getCompanyId(req), { ...req.query, action_type: req.query.action_type || 'EMAIL' });
       res.json(paginatedResponse(result.items, result.total, 1, result.limit));
     } catch (err) { next(err); }
   }
@@ -1234,28 +1218,28 @@ class CustomerBillController {
   // ── Collection Actions ──
   async listCollectionActions(req, res, next) {
     try {
-      const result = service.listCollectionActions(getCompanyId(req), req.query);
+      const result = this.service.listCollectionActions(getCompanyId(req), req.query);
       res.json(paginatedResponse(result.items, result.total, result.page || 1, result.limit || 50));
     } catch (err) { next(err); }
   }
 
   async getCollectionAction(req, res, next) {
     try {
-      const result = service.getCollectionAction(req.params.id, getCompanyId(req));
+      const result = this.service.getCollectionAction(req.params.id, getCompanyId(req));
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async createCollectionAction(req, res, next) {
     try {
-      const result = service.createCollectionAction(getCompanyId(req), req.body, req.user.userId);
+      const result = this.service.createCollectionAction(getCompanyId(req), req.body, req.user.userId);
       res.status(201).json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async executeCollectionAction(req, res, next) {
     try {
-      const result = service.executeCollectionAction(req.params.id, getCompanyId(req), req.user.userId, req.body.response_status);
+      const result = this.service.executeCollectionAction(req.params.id, getCompanyId(req), req.user.userId, req.body.response_status);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
@@ -1263,21 +1247,21 @@ class CustomerBillController {
   // ── Templates ──
   async listTemplates(req, res, next) {
     try {
-      const result = service.listTemplates(getCompanyId(req), req.query);
+      const result = this.service.listTemplates(getCompanyId(req), req.query);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async getTemplate(req, res, next) {
     try {
-      const result = service.getTemplate(req.params.id, getCompanyId(req));
+      const result = this.service.getTemplate(req.params.id, getCompanyId(req));
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async createTemplate(req, res, next) {
     try {
-      const result = service.createTemplate(getCompanyId(req), req.body, req.user.userId);
+      const result = this.service.createTemplate(getCompanyId(req), req.body, req.user.userId);
       res.status(201).json(successResponse(result));
     } catch (err) { next(err); }
   }
@@ -1285,49 +1269,49 @@ class CustomerBillController {
   // ── Interest ──
   async listInterestRules(req, res, next) {
     try {
-      const result = service.listInterestRules(getCompanyId(req), req.query);
+      const result = this.service.listInterestRules(getCompanyId(req), req.query);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async getInterestRule(req, res, next) {
     try {
-      const result = service.getInterestRule(req.params.id, getCompanyId(req));
+      const result = this.service.getInterestRule(req.params.id, getCompanyId(req));
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async createInterestRule(req, res, next) {
     try {
-      const result = service.createInterestRule(getCompanyId(req), req.body, req.user.userId);
+      const result = this.service.createInterestRule(getCompanyId(req), req.body, req.user.userId);
       res.status(201).json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async calculateInterest(req, res, next) {
     try {
-      const result = service.calculateInterest(getCompanyId(req), req.params.billId, req.query.calculation_date);
+      const result = this.service.calculateInterest(getCompanyId(req), req.params.billId, req.query.calculation_date);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async createInterestCharge(req, res, next) {
     try {
-      const result = service.createInterestCharge(getCompanyId(req), req.params.billId, req.body.calculation_date, req.user.userId);
+      const result = this.service.createInterestCharge(getCompanyId(req), req.params.billId, req.body.calculation_date, req.user.userId);
       res.status(201).json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async approveInterestCharge(req, res, next) {
     try {
-      const result = service.approveInterestCharge(req.params.id, getCompanyId(req), req.body.approved_amount, req.user.userId);
+      const result = this.service.approveInterestCharge(req.params.id, getCompanyId(req), req.body.approved_amount, req.user.userId);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async postInterestCharge(req, res, next) {
     try {
-      const result = service.postInterestCharge(req.params.id, getCompanyId(req), req.user.userId);
+      const result = this.service.postInterestCharge(req.params.id, getCompanyId(req), req.user.userId);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
@@ -1335,42 +1319,42 @@ class CustomerBillController {
   // ── Bad Debt ──
   async listBadDebtCases(req, res, next) {
     try {
-      const result = service.listBadDebtCases(getCompanyId(req), req.query);
+      const result = this.service.listBadDebtCases(getCompanyId(req), req.query);
       res.json(paginatedResponse(result.items, result.total, result.page || 1, result.limit || 50));
     } catch (err) { next(err); }
   }
 
   async getBadDebtCase(req, res, next) {
     try {
-      const result = service.getBadDebtCase(req.params.id, getCompanyId(req));
+      const result = this.service.getBadDebtCase(req.params.id, getCompanyId(req));
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async createBadDebtCase(req, res, next) {
     try {
-      const result = service.createBadDebtCase(getCompanyId(req), req.body, req.user.userId);
+      const result = this.service.createBadDebtCase(getCompanyId(req), req.body, req.user.userId);
       res.status(201).json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async approveBadDebtCase(req, res, next) {
     try {
-      const result = service.approveBadDebtCase(req.params.id, getCompanyId(req), req.user.userId);
+      const result = this.service.approveBadDebtCase(req.params.id, getCompanyId(req), req.user.userId);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async writeOffBadDebt(req, res, next) {
     try {
-      const result = service.writeOffBadDebt(req.params.id, getCompanyId(req), req.user.userId);
+      const result = this.service.writeOffBadDebt(req.params.id, getCompanyId(req), req.user.userId);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async reverseBadDebtCase(req, res, next) {
     try {
-      const result = service.reverseBadDebtCase(req.params.id, getCompanyId(req), req.user.userId);
+      const result = this.service.reverseBadDebtCase(req.params.id, getCompanyId(req), req.user.userId);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
@@ -1378,42 +1362,42 @@ class CustomerBillController {
   // ── Payment Plans ──
   async listPaymentPlans(req, res, next) {
     try {
-      const result = service.listPaymentPlans(getCompanyId(req), req.query);
+      const result = this.service.listPaymentPlans(getCompanyId(req), req.query);
       res.json(paginatedResponse(result.items, result.total, result.page || 1, result.limit || 50));
     } catch (err) { next(err); }
   }
 
   async getPaymentPlan(req, res, next) {
     try {
-      const result = service.getPaymentPlan(req.params.id, getCompanyId(req));
+      const result = this.service.getPaymentPlan(req.params.id, getCompanyId(req));
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async createPaymentPlan(req, res, next) {
     try {
-      const result = service.createPaymentPlan(getCompanyId(req), req.body, req.user.userId);
+      const result = this.service.createPaymentPlan(getCompanyId(req), req.body, req.user.userId);
       res.status(201).json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async approvePaymentPlan(req, res, next) {
     try {
-      const result = service.approvePaymentPlan(req.params.id, getCompanyId(req), req.user.userId);
+      const result = this.service.approvePaymentPlan(req.params.id, getCompanyId(req), req.user.userId);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async cancelPaymentPlan(req, res, next) {
     try {
-      const result = service.cancelPaymentPlan(req.params.id, getCompanyId(req), req.user.userId);
+      const result = this.service.cancelPaymentPlan(req.params.id, getCompanyId(req), req.user.userId);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async applyPaymentToPlan(req, res, next) {
     try {
-      const result = service.applyPaymentToPlan(getCompanyId(req), req.params.id, req.body.payment_id, req.body.amount);
+      const result = this.service.applyPaymentToPlan(getCompanyId(req), req.params.id, req.body.payment_id, req.body.amount);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
@@ -1421,7 +1405,7 @@ class CustomerBillController {
   // ── Risk Scoring ──
   async calculateRiskScore(req, res, next) {
     try {
-      const result = service.calculateRiskScore(getCompanyId(req), req.params.contactId);
+      const result = this.service.calculateRiskScore(getCompanyId(req), req.params.contactId);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
@@ -1429,7 +1413,7 @@ class CustomerBillController {
   // ── Forecast ──
   async getCollectionForecast(req, res, next) {
     try {
-      const result = service.getCollectionForecast(getCompanyId(req), req.query);
+      const result = this.service.getCollectionForecast(getCompanyId(req), req.query);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
@@ -1437,21 +1421,21 @@ class CustomerBillController {
   // ── Escalation ──
   async createEscalation(req, res, next) {
     try {
-      const result = service.createEscalation(getCompanyId(req), req.body.customer_id, req.body.bill_id, req.body.escalation_level, req.body.reason, req.user.userId);
+      const result = this.service.createEscalation(getCompanyId(req), req.body.customer_id, req.body.bill_id, req.body.escalation_level, req.body.reason, req.user.userId);
       res.status(201).json(successResponse(result));
     } catch (err) { next(err); }
   }
 
   async listEscalations(req, res, next) {
     try {
-      const result = service.listEscalations(getCompanyId(req), req.query);
+      const result = this.service.listEscalations(getCompanyId(req), req.query);
       res.json(paginatedResponse(result.items, result.total, result.page || 1, result.limit || 50));
     } catch (err) { next(err); }
   }
 
   async approveEscalation(req, res, next) {
     try {
-      const result = service.approveEscalation(req.params.id, getCompanyId(req), req.user.userId);
+      const result = this.service.approveEscalation(req.params.id, getCompanyId(req), req.user.userId);
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }
@@ -1459,7 +1443,7 @@ class CustomerBillController {
   // ── Dashboard ──
   async getCollectionsDashboard(req, res, next) {
     try {
-      const result = service.getCollectionsDashboard(getCompanyId(req));
+      const result = this.service.getCollectionsDashboard(getCompanyId(req));
       res.json(successResponse(result));
     } catch (err) { next(err); }
   }

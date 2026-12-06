@@ -77,7 +77,7 @@ window.PageModules.ledger = {
       select.innerHTML = '<option value="">Select account</option>' + items.map(a =>
         `<option value="${a.id}">${a.code} - ${a.name}</option>`
       ).join('');
-    } catch {}
+    } catch { /* intentionally empty */ }
   },
 
   fmtDate(v) {

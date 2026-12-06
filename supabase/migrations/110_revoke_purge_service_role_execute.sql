@@ -1,0 +1,25 @@
+-- Phase 2.24K: revoke the remaining repository-defined service_role EXECUTE
+-- privilege on public.purge_all_tenant_data().
+--
+-- Context:
+--   * The application-level purge route was retired in Phase 2.24H
+--     (POST /api/storage/purge-all-data is permanently fail-closed) and the
+--     service method now throws before any confirmation parsing, database
+--     access, or service-role client construction.
+--   * Phase 2.24J confirmed that no reachable application invocation path
+--     remains and that service_role is the only non-owner role with EXECUTE.
+--
+-- Scope:
+--   * Revokes EXECUTE from service_role only.
+--   * Does NOT change the function definition, ownership, SECURITY DEFINER,
+--     search_path, function body, RLS, policies, or any other role's privileges.
+--   * PUBLIC, anon and authenticated were already revoked in 091/093/094.
+--
+-- Repeatability:
+--   REVOKE is idempotent; re-running this migration is safe.
+--
+-- NOTE: This migration was prepared as SOURCE ONLY (Phase 2.24K). It has NOT
+-- been executed. The production ACL is UNVERIFIED and UNCHANGED until a
+-- separately authorized execution and post-execution verification occur.
+
+REVOKE EXECUTE ON FUNCTION public.purge_all_tenant_data() FROM service_role;

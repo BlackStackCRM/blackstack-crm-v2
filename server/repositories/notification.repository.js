@@ -11,7 +11,7 @@ class NotificationRepository extends BaseRepository {
     const where = ['n.company_id = ?'];
     const params = [options.companyId || 'default'];
 
-    if (options.userId) { where.push('n.user_id = ?'); params.push(options.userId); }
+    if (options.userId) { where.push('(n.user_id = ? OR n.supabase_user_id = ?)'); params.push(options.userId, options.userId); }
     if (options.isRead !== undefined) { where.push('n.is_read = ?'); params.push(options.isRead ? 1 : 0); }
     if (options.type) { where.push('n.type = ?'); params.push(options.type); }
 
@@ -24,7 +24,7 @@ class NotificationRepository extends BaseRepository {
   }
 
   async unreadCount(companyId, userId) {
-    const row = this.conn.get('SELECT COUNT(*) as total FROM notifications WHERE company_id = ? AND user_id = ? AND is_read = 0', [companyId, userId]);
+    const row = this.conn.get('SELECT COUNT(*) as total FROM notifications WHERE company_id = ? AND (user_id = ? OR supabase_user_id = ?) AND is_read = 0', [companyId, userId, userId]);
     return row?.total || 0;
   }
 
@@ -35,7 +35,7 @@ class NotificationRepository extends BaseRepository {
 
   async markAllRead(companyId, userId) {
     const now = new Date().toISOString();
-    this.conn.run('UPDATE notifications SET is_read = 1, read_at = ? WHERE company_id = ? AND user_id = ? AND is_read = 0', [now, companyId, userId]);
+    this.conn.run('UPDATE notifications SET is_read = 1, read_at = ? WHERE company_id = ? AND (user_id = ? OR supabase_user_id = ?) AND is_read = 0', [now, companyId, userId, userId]);
   }
 }
 

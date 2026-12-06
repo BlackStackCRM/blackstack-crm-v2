@@ -272,7 +272,7 @@ window.PageModules.bills = {
     modal.open();
 
     let billContact = null;
-    const contactSelector = new EntitySelector(modal.element.querySelector('#bill-contact-selector'), {
+    new EntitySelector(modal.element.querySelector('#bill-contact-selector'), {
       type: 'contact', placeholder: 'Select customer...', allowCreate: true,
       onCreate: () => window.PageModules.contacts.openFormAndWait(),
       onChange: async (c) => {
@@ -280,7 +280,7 @@ window.PageModules.bills = {
         billContact = c;
         let orgName = '';
         const orgId = c.organizationId || c.organization_id;
-        if (orgId) { try { const o = await API.get('/organizations/' + orgId); orgName = (o?.data || o)?.name || ''; } catch {} }
+        if (orgId) { try { const o = await API.get('/organizations/' + orgId); orgName = (o?.data || o)?.name || ''; } catch { /* intentionally empty */ } }
         document.getElementById('bill-contact-info').innerHTML = (c.email || 'no email') + ' · ' + (c.phone || 'no phone') + (orgName ? ' · ' + orgName : '');
         document.getElementById('bill-contact-info').classList.remove('hidden');
       },

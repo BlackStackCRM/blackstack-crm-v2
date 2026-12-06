@@ -1,5 +1,4 @@
 const { getConn } = require('../utils/db');
-const { resolveCaller } = require('../services/rbac.service');
 
 const BYPASS_PREFIXES = ['/auth/', '/wallet/'];
 
@@ -23,22 +22,24 @@ function isSubscriptionBypassPath(pathname = '') {
 function createCheckSubscriptionStatus(getDatabase = getConn) {
   return function checkSubscriptionStatus(req, res, next) {
     try {
-      const db = getDatabase();
-      // `req.user.role` is the legacy database role (often `ADMIN`), not the
-      // normalized hierarchy role. Resolve it from SQLite so only a real
-      // Mother Company/platform account bypasses tenant subscription gating.
-      const caller = req.user && req.user.userId
-        ? resolveCaller(db, { userId: req.user.userId })
-        : null;
-      if (caller && caller.role === 'platform') return next();
+      // PHASE 1M: the authorization identity comes ONLY from the validated
+      // Supabase-backed JWT claims (Phase 1G hierarchyRole + companyId). There
+      // is NO local account-table fallback: a token without claims is rejected
+      // before any local DB access.
+      const role = req.user && req.user.hierarchyRole;
+      if (role === 'platform') return next();
 
       const companyId = req.user && (req.user.companyId || req.user.company_id);
-      if (!companyId) {
+      if (!role || !companyId) {
         return res.status(403).json({
           error: 'SUBSCRIPTION_INACTIVE', reason: 'NONE',
           message: 'Your subscription is not active. Please recharge your wallet immediately to continue using the software.',
         });
       }
+
+      // The subscriptions row is business data (not authorization); it is read
+      // only after the claim-based identity check above.
+      const db = getDatabase();
 
       const latest = db.get(
         `SELECT status, COALESCE(end_date, expires_at) AS end_date

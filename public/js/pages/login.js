@@ -64,20 +64,6 @@
       : '<span class="material-symbols-outlined text-[18px]">login</span> Sign in';
   }
 
-  function parseVersion(v) {
-    const parts = String(v || '0.0.0').split('.').map((n) => parseInt(n, 10) || 0);
-    return { major: parts[0] || 0, minor: parts[1] || 0, patch: parts[2] || 0 };
-  }
-
-  function isNewer(candidate, current) {
-    const A = parseVersion(candidate);
-    const B = parseVersion(current);
-    for (const key of ['major', 'minor', 'patch']) {
-      if (A[key] !== B[key]) return A[key] > B[key];
-    }
-    return false;
-  }
-
   function formatVersion(v) {
     return v && v !== '0.0.0' ? `v${v}` : 'v—';
   }
@@ -232,20 +218,6 @@
     try {
       await window.desktop.postponeUpdate();
       renderUpdateState({ status: 'POSTPONED' });
-    } catch (e) {
-      renderUpdateState({ status: 'ERROR', error: String(e && e.message || e) });
-    }
-  }
-
-  async function installUpdate() {
-    if (!hasDesktop) return;
-    hideError();
-    try {
-      const result = await window.desktop.installUpdate();
-      if (!result.ok) {
-        renderUpdateState({ status: 'ERROR', error: result.message || 'Failed to install update' });
-      }
-      // State changes handled by main process events
     } catch (e) {
       renderUpdateState({ status: 'ERROR', error: String(e && e.message || e) });
     }

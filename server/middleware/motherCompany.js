@@ -130,6 +130,11 @@ function requireAnyMotherCompanyPermission() {
   };
 }
 
+// Legacy alias for backward compatibility with existing code
+function requirePlatform(permissionCode) {
+  return requireMotherCompany(permissionCode);
+}
+
 module.exports = {
   MOTHER_COMPANY_PERMISSIONS,
   ALL_MOTHER_COMPANY_PERMISSIONS,
@@ -137,4 +142,6 @@ module.exports = {
   isMotherCompanyUser,
   requireMotherCompany,
   requireAnyMotherCompanyPermission,
+  requirePlatform,
+  isPlatformAccount,
 };

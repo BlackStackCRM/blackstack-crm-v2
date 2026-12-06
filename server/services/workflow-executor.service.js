@@ -70,7 +70,7 @@ class WorkflowExecutorService {
   }
 
   async createTask(action, context) {
-    const { title, description, contact_id, deal_id, assigned_to, due_date, priority } = action.config || {};
+    const { title, description, contact_id, deal_id, assigned_to, due_date } = action.config || {};
     if (!title) return { created: false, reason: 'Title required' };
     const id = generateId('task');
     const now = new Date().toISOString();

@@ -1,51 +1,36 @@
 const { test, expect } = require('../fixtures');
+const { loginViaUI, gotoRoute, apiAsAdmin } = require('./harness');
 
-test('Storage factory reset blocks unavailable cloud purge and clears the disposable local database', async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto('/login.html', { waitUntil: 'domcontentloaded' });
-  await page.fill('#login-email', 'admin@blackstack.local');
-  await page.fill('#login-password', 'admin123');
-  await page.click('#login-submit');
-  await page.waitForURL('**/index.html*', { timeout: 20000 });
+test('Storage purge is retired: UI action absent and endpoint denies with PURGE_RETIRED', async ({ page }) => {
+  await loginViaUI(page);
+  await gotoRoute(page, 'storage');
 
-  await page.goto('/index.html#storage', { waitUntil: 'domcontentloaded' });
-  await expect(page.locator('#storage-purge-all')).toBeVisible({ timeout: 20000 });
-  const metrics = () => page.evaluate(() => window.API.get('/storage/sqlite'));
-  const before = await metrics();
-  expect(before.rowCounts.users).toBeGreaterThan(0);
-  expect(before.rowCounts.companies).toBeGreaterThan(1);
+  // The danger-zone purge action must no longer exist in the UI.
+  await expect(page.locator('#storage-purge-all')).toHaveCount(0);
+  await expect(page.locator('#storage-danger-zone')).toHaveCount(0);
 
-  // The runner starts the app with Supabase disabled. Requesting a cloud purge
-  // must fail before any local transaction is opened.
-  await page.click('#storage-purge-all');
-  await expect(page.locator('#storage-cloud-purge')).toBeVisible();
-  await page.locator('#storage-cloud-purge').check();
-  await page.locator('#storage-purge-word').fill('DELETE ALL DATA');
-  const cloudResponsePromise = page.waitForResponse(response => response.url().includes('/api/storage/purge-all-data'));
-  await page.locator('#storage-purge-confirm').click();
-  const cloudResponse = await cloudResponsePromise;
-  expect(cloudResponse.status()).toBeGreaterThanOrEqual(400);
-  const afterBlockedCloudPurge = await metrics();
-  expect(afterBlockedCloudPurge.rowCounts.companies).toBe(before.rowCounts.companies);
-  expect(afterBlockedCloudPurge.rowCounts.users).toBe(before.rowCounts.users);
+  const before = await apiAsAdmin(page, 'GET', '/api/storage/sqlite');
+  expect(before.status).toBe(200);
+  expect(before.json.data.rowCounts.users).toBeGreaterThan(0);
+  expect(before.json.data.rowCounts.companies).toBeGreaterThan(1);
 
-  // Local-only reset is then exercised on this disposable database copy.
-  await page.click('#storage-purge-all');
-  await expect(page.locator('#storage-cloud-purge')).toBeVisible();
-  await page.locator('#storage-purge-word').fill('DELETE ALL DATA');
-  const localResponsePromise = page.waitForResponse(response => response.url().includes('/api/storage/purge-all-data'));
-  await page.locator('#storage-purge-confirm').click();
-  const localResponse = await localResponsePromise;
-  expect(localResponse.status()).toBe(200);
-  const responseBody = await localResponse.json();
-  expect(responseBody.data.cloudPurged).toBe(false);
+  // A direct API request must be denied before any service-role RPC is reached.
+  const denied = await apiAsAdmin(page, 'POST', '/api/storage/purge-all-data', {
+    confirm: 'DELETE ALL DATA',
+    alsoPurgeSupabase: true,
+  });
 
-  const afterLocalPurge = await metrics();
-  expect(afterLocalPurge.rowCounts.users).toBe(1);
-  expect(afterLocalPurge.rowCounts.companies).toBe(1);
-  expect(afterLocalPurge.rowCounts.agencies).toBe(0);
-  expect(afterLocalPurge.rowCounts.customerTenantAgencies).toBe(0);
-  for (const table of ['contacts', 'organizations', 'leads', 'deals', 'tasks', 'appointments', 'invoices', 'payments', 'auditLogs']) {
-    expect(afterLocalPurge.rowCounts[table]).toBe(0);
-  }
+  expect(denied.status).toBe(403);
+  expect(denied.json.error.code).toBe('PURGE_RETIRED');
+
+  // Nothing was deleted locally.
+  const after = await apiAsAdmin(page, 'GET', '/api/storage/sqlite');
+  expect(after.json.data.rowCounts.users).toBe(before.json.data.rowCounts.users);
+  expect(after.json.data.rowCounts.companies).toBe(before.json.data.rowCounts.companies);
+  expect(after.json.data.rowCounts.agencies).toBe(before.json.data.rowCounts.agencies);
+
+  // Unrelated storage functionality is still rendered.
+  await expect(page.locator('#storage-refresh')).toBeVisible();
+  await expect(page.locator('#cloud-verify')).toBeVisible();
+  await expect(page.locator('#storage-vacuum')).toBeVisible();
 });

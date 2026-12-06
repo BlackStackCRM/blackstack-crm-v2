@@ -368,7 +368,7 @@ window.PageModules.motherCompany = {
           <span class="material-symbols-outlined text-[32px] text-on-surface-variant/50">domain_disabled</span>
           <p class="font-body text-body-sm text-on-surface-variant mt-3">No distribution agencies yet.</p>
           ${this.can('mother_company.agencies.create')
-            ? '<p class="font-body-sm text-body-sm text-on-surface-variant/80 mt-1">Use “New agency” to create the first one.</p>'
+            ? '<p class="font-body-sm text-body-sm text-on-surface-variant/80 mt-1">Use "New agency" to create the first one.</p>'
             : ''}
         </div>`;
       return;
@@ -503,14 +503,12 @@ window.PageModules.motherCompany = {
     if (!ids.length) return;
     let reason;
     if (status === 'SUSPENDED') {
-      // eslint-disable-next-line no-alert
       reason = window.prompt('Reason for suspension (applies to all selected, required):');
       if (!reason || !reason.trim()) return;
     }
     let ok = 0;
     for (const id of ids) {
       try {
-        // eslint-disable-next-line no-await-in-loop
         await window.API.post(`/mother-company/agencies/${id}/status`, { status, reason: reason || 'Bulk action by Mother Company operator' });
         ok += 1;
       } catch (e) { /* keep going; report the count */ }
@@ -523,12 +521,10 @@ window.PageModules.motherCompany = {
   async bulkRemove() {
     const ids = this.selectedIds.slice();
     if (!ids.length) return;
-    // eslint-disable-next-line no-alert
     if (!window.confirm(`WARNING: This will permanently delete ${ids.length} selected agencies and ALL related data (admins, customers, history). This cannot be undone. Continue?`)) return;
     let ok = 0;
     for (const id of ids) {
       try {
-        // eslint-disable-next-line no-await-in-loop
         await window.API.del(`/mother-company/agencies/${id}`);
         ok += 1;
       } catch (e) { /* keep going */ }
@@ -547,7 +543,6 @@ window.PageModules.motherCompany = {
   },
 
   async removeAgency(id) {
-    // eslint-disable-next-line no-alert
     if (!window.confirm('WARNING: This will permanently delete the agency and ALL related data (admins, customers, history). This cannot be undone. Are you sure?')) return;
     try {
       await window.API.del(`/mother-company/agencies/${id}`);
@@ -798,7 +793,6 @@ window.PageModules.motherCompany = {
   async changeStatus(id, status) {
     let reason;
     if (status === 'SUSPENDED') {
-      // eslint-disable-next-line no-alert
       reason = window.prompt('Reason for suspension (required):');
       if (!reason || !reason.trim()) return;
     }

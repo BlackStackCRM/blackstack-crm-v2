@@ -28,8 +28,6 @@ function databaseSize() {
   } catch { return 0; }
 }
 
-function availableDiskSpace() { return freeDiskSpace(); }
-
 /**
  * Free disk space for the volume hosting user data, via PowerShell on
  * Windows or statfs elsewhere. Returns bytes or null when unavailable.

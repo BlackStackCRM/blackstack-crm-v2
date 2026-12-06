@@ -74,7 +74,7 @@ window.PageModules.deals = {
     try {
       const pres = await API.get('/pipelines');
       pipelines = pres?.data || pres || [];
-    } catch {}
+    } catch { /* intentionally empty */ }
     const hasStages = pipelines.some(p => (p.stages || []).length);
     if (!hasStages) {
       try {
@@ -88,7 +88,7 @@ window.PageModules.deals = {
             pipelines = [{ id: '', name: 'Default', stages }];
           }
         }
-      } catch {}
+      } catch { /* intentionally empty */ }
     }
     return pipelines;
   },
@@ -105,7 +105,7 @@ window.PageModules.deals = {
         stageSel.innerHTML = '<option value="">All stages</option>' +
           uniqueStages.map(s => `<option value="${this.escapeHTML(s.id)}">${this.escapeHTML(s.name)}</option>`).join('');
       }
-    } catch {}
+    } catch { /* intentionally empty */ }
   },
 
   stageName(id) {
@@ -163,7 +163,6 @@ window.PageModules.deals = {
     }
   },
 openRowMenu(row) {
-    const isEditable = !['WON', 'LOST'].includes(row.status || row.status);
     const actions = [
       '<a href="#deals/' + this.escapeHTML(row.id) + '" class="flex items-center gap-2 px-3 py-2 rounded hover:bg-surface-container text-body-md"><span class="material-symbols-outlined text-[18px]">visibility</span> View</a>',
       '<button data-act="edit" class="flex items-center gap-2 px-3 py-2 rounded hover:bg-surface-container text-body-md text-left"><span class="material-symbols-outlined text-[18px]">edit</span> Edit</button>',
@@ -347,7 +346,7 @@ openRowMenu(row) {
         let orgName = '';
         const orgId = c.organizationId || c.organization_id;
         if (orgId) {
-          try { const o = await API.get('/organizations/' + orgId); orgName = (o?.data || o)?.name || ''; } catch {}
+          try { const o = await API.get('/organizations/' + orgId); orgName = (o?.data || o)?.name || ''; } catch { /* intentionally empty */ }
         }
         showInfo((c.email || 'no email') + ' · ' + (c.phone || 'no phone') + (orgName ? ' · ' + orgName : ''));
       },
@@ -388,9 +387,9 @@ openRowMenu(row) {
     if (isEdit && (d.organizationId || d.organization_id) && !(d.contactId || d.contact_id)) {
       modal.element.querySelector('input[name="relatedType"][value="organization"]').checked = true;
       orgWrap.classList.remove('hidden'); contactWrap.classList.add('hidden');
-      try { const o = await API.get('/organizations/' + (d.organizationId || d.organization_id)); const od = o?.data || o; if (od) orgSelector.setValue(od); } catch {}
+      try { const o = await API.get('/organizations/' + (d.organizationId || d.organization_id)); const od = o?.data || o; if (od) orgSelector.setValue(od); } catch { /* intentionally empty */ }
     } else if (isEdit && (d.contactId || d.contact_id)) {
-      try { const c = await API.get('/contacts/' + (d.contactId || d.contact_id)); const cd = c?.data || c; if (cd) contactSelector.setValue(cd); } catch {}
+      try { const c = await API.get('/contacts/' + (d.contactId || d.contact_id)); const cd = c?.data || c; if (cd) contactSelector.setValue(cd); } catch { /* intentionally empty */ }
     }
 
     modal.element.querySelector('#deal-form').addEventListener('submit', async (e) => {

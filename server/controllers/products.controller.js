@@ -22,8 +22,6 @@ function logAudit(conn, companyId, userId, action, entityId, oldValues, newValue
   } catch { /* audit logging should not break the main flow */ }
 }
 
-const { InventoryRepository } = require('../repositories/inventory.repository');
-
 class ProductsController {
   constructor() {
     this.conn = getConn();

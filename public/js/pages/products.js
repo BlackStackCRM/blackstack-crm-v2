@@ -865,9 +865,7 @@ window.PageModules.products = {
 
     // Model dropdown → auto-resolve hierarchy
     const modelSelect = form.querySelector('select[name="model_id"]') || form.querySelector('#prod-model');
-    const pathBreadcrumb = modal.element.querySelector('#prod-path-breadcrumb');
     const pathText = modal.element.querySelector('#prod-path-text');
-    const pathDetail = modal.element.querySelector('#prod-path-detail');
     const pathGroup = modal.element.querySelector('#prod-path-group');
     const pathCategory = modal.element.querySelector('#prod-path-category');
     const pathBrand = modal.element.querySelector('#prod-path-brand');

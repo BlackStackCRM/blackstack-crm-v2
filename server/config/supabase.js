@@ -23,7 +23,7 @@
  *     - RLS-protected table reads           (own agency rows only)
  */
 
-const { createClient: supabaseCreateClient, SupabaseClient } = require('@supabase/supabase-js');
+const { createClient: supabaseCreateClient } = require('@supabase/supabase-js');
 
 /**
  * Creates a fetch wrapper that aborts the underlying request after `timeoutMs`
@@ -111,6 +111,25 @@ function getSupabaseClient(timeoutMs = 30000) {
   });
 }
 
+/**
+ * Create a Supabase client with the service role key for privileged operations.
+ * Only available in non-desktop builds (server/CI). Returns null for desktop builds.
+ * @param {number} timeoutMs
+ * @returns {SupabaseClient|null}
+ */
+function getServiceRoleClient(timeoutMs = 30000) {
+  if (isDesktopBuild()) return null;
+  const key = getServiceRoleKey();
+  if (!key) return null;
+  return supabaseCreateClient(getSupabaseUrl(), key, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+    fetch: createTimeoutFetch(timeoutMs),
+  });
+}
+
 module.exports = {
   isConfigured,
   getSupabaseUrl,
@@ -118,6 +137,7 @@ module.exports = {
   getServiceRoleKey,
   getProjectRef,
   getSupabaseClient,
+  getServiceRoleClient,
   supabaseCreateClient,
   createTimeoutFetch,
 };

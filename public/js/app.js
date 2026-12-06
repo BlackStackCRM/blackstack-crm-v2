@@ -7,17 +7,12 @@
 
   const routes = {
     'dashboard': { module: 'dashboard' },
-    // Mother Company control dashboard. Navigation is hidden from users without a
-    // mother_company.* permission, but the API guards are what actually protect
-    // it — reaching this route directly yields an empty shell and 403s.
     'mother-company': { module: 'motherCompany' },
+    // PHASE 1 (old account architecture removal): the mother-company,
+    // agency-control, customer-tenants and hierarchy routes have been retired.
     'wallet': { module: 'wallet' },
     'subscriptions': { module: 'subscriptions' },
     'storage': { module: 'storage' },
-    'agency-control': { module: 'agencyControl' },
-    'customer-tenants': { module: 'agencyControl', mode: 'customers-only' },
-    // Role-scoped hierarchy management (agency / sub_agency only).
-    'hierarchy': { module: 'hierarchy' },
     // Forced password change (must_change_password accounts only — the guard
     // below blocks every other route until the flag clears).
     'change-password': { module: 'changePassword' },
@@ -135,7 +130,7 @@
     // dashboard, whose API calls can fail for the half-provisioned identity,
     // and the 401/403 interceptor bounces the user back to login — the loop.
     let cpUser = null;
-    try { cpUser = JSON.parse(localStorage.getItem('crm_user') || 'null'); } catch {}
+    try { cpUser = JSON.parse(localStorage.getItem('crm_user') || 'null'); } catch { /* intentionally empty */ }
     if (cpUser && cpUser.mustChangePassword && hash !== 'change-password') {
       window.location.hash = '#change-password';
       loadPage('change-password');
@@ -146,7 +141,7 @@
     }
 
     if (currentCleanup) {
-      try { currentCleanup(); } catch (e) {}
+      try { currentCleanup(); } catch (e) { /* intentionally empty */ }
       currentCleanup = null;
     }
 
@@ -178,7 +173,7 @@
     if (rolePermissions) {
       const path = hash.split('?')[0];
       const roleProtectedPaths = new Set([
-        'mother-company', 'agency-control', 'customer-tenants', 'hierarchy', 'users', 'settings', 'storage',
+        'users', 'settings', 'storage',
       ]);
       // Refresh the server role before opening a protected page. The local
       // profile can outlive an agency reassignment or a role repair.
@@ -195,27 +190,13 @@
           return;
         }
       }
-      const role = rolePermissions.role();
-      // Agency Control is the single network-management interface for
-      // platform/distribution roles. Sub-agencies use its customer-only view.
-      // Keep the old hash links working by redirecting them to the canonical
-      // menu/page for the signed-in role.
-      if (path === 'hierarchy' || (path === 'agency-control' && role === 'sub_agency')) {
-        const destination = role === 'platform' || role === 'agency'
-          ? 'agency-control'
-          : role === 'sub_agency' ? 'customer-tenants' : 'dashboard';
-        window.location.hash = `#${destination}`;
-        loadPage(destination);
-        return;
-      }
+      // PHASE 1 (old account architecture removal): the hierarchy /
+      // agency-control redirect block has been retired.
       const restricted = {
-        'mother-company': rolePermissions.canViewMotherCompany(),
         subscriptions: rolePermissions.hasRole('platform'),
         storage: rolePermissions.hasRole('platform'),
-        'agency-control': rolePermissions.canViewAgencyControl(),
         users: rolePermissions.canViewUsers(),
         settings: rolePermissions.canViewSettings(),
-        'customer-tenants': rolePermissions.canViewCustomerTenants(),
       };
       if (Object.prototype.hasOwnProperty.call(restricted, path) && !restricted[path]) {
         main.innerHTML = '<div class="max-w-lg mx-auto mt-12 text-center"><h1 class="font-display text-h2">This page is not available for your role.</h1><a class="inline-block mt-4 underline" href="#dashboard">Return to Dashboard</a></div>';

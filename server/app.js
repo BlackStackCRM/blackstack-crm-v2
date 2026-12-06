@@ -7,7 +7,6 @@ const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
 const path = require('path');
 
-const { migrate } = require('./database/migrate');
 const { seed } = require('./database/seed');
 const { runSafeMigrations } = require('./services/safeMigrationRunner');
 const { APP_VERSION } = require('./version');
@@ -35,6 +34,7 @@ const customersRoutes = require('./routes/customers');
 const appointmentsRoutes = require('./routes/appointments');
 const notificationsRoutes = require('./routes/notifications');
 const notesRoutes = require('./routes/notes');
+const motherCompanyRoutes = require('./routes/motherCompany');
 
 const app = express();
 
@@ -168,10 +168,13 @@ app.use('/api', (req, res, next) => {
 });
 
 app.use('/api/auth', authRoutes);
-// Mother Company / Distribution Agency control (Phase 1).
-// Self-guarded: this router applies authMiddleware + requireMotherCompany to
-// every route, so mounting it introduces no unauthenticated surface.
-app.use('/api/mother-company', require('./routes/motherCompany'));
+// Supabase-first account provisioning (trusted Edge Function; anon key only).
+app.use('/api/provision', require('./routes/provisioning'));
+// Mother Company Control Dashboard — Phase 1
+app.use('/api/mother-company', motherCompanyRoutes);
+// PHASE 1 (old account architecture removal): the Mother Company and
+// Agency Control routers have been retired. Wallet and subscription/billing
+// routers remain (protected CRM billing surface).
 app.use('/api/wallet', require('./routes/wallet'));
 app.use('/api/subscriptions', require('./routes/subscriptions'));
 app.use('/api/storage', require('./routes/storage'));
@@ -200,7 +203,10 @@ app.use('/api/appointments', appointmentsRoutes);
 app.use('/api/notifications', notificationsRoutes);
 app.use('/api/notes', notesRoutes);
 app.use('/api/datasafety', require('./routes/dataSafety'));
-app.use('/api/agency-control', require('./routes/agencyControl'));
+// PHASE 1 (old account architecture removal): the agency-control and
+// account-creation (/api/accounts/create) routers have been retired. The
+// password-change endpoint (/api/auth/password/change) is preserved inside
+// routes/rbac.js for the protected change-password flow.
 app.use('/api', require('./routes/rbac'));
 app.use('/api/ai', require('./routes/ai'));
 app.use('/api/deletion', require('./routes/deletion'));
@@ -212,8 +218,8 @@ app.get('/api', (req, res) => {
       name: 'BlackStack CRM V2 API',
       version: APP_VERSION,
       endpoints: [
-        '/api/auth', '/api/dashboard', '/api/contacts', '/api/organizations',
-        '/api/mother-company', '/api/wallet', '/api/subscriptions', '/api/storage',
+        '/api/auth', '/api/mother-company', '/api/dashboard', '/api/contacts', '/api/organizations',
+        '/api/wallet', '/api/subscriptions', '/api/storage',
         '/api/deals', '/api/pipelines', '/api/products', '/api/invoices',
         '/api/payments', '/api/activities', '/api/tasks', '/api/workflows',
         '/api/reports', '/api/users', '/api/settings', '/api/search', '/api/audit',

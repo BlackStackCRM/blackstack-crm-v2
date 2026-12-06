@@ -68,6 +68,20 @@ class SessionManager {
       permissions: context.permissions || [],
       roleIds: context.roleIds || [],
       sessionId: context.sessionId || require('../utils/generateId').generateId('sess'),
+      // PHASE 1G additive authorization claims (server-signed, never client-set).
+      // hierarchyRole is REQUIRED for newly issued sessions; the auth middleware
+      // fails closed on tokens that lack it (old pre-1G sessions re-login).
+      // agencyId is the Supabase/cloud agency UUID (== the local mirror agency id,
+      // since the 1F mirror stores cloud UUIDs as agencies.id); null for platform
+      // and customer_tenant accounts. parentUserId is optional scope metadata.
+      hierarchyRole: context.hierarchyRole,
+      agencyId: context.agencyId ?? null,
+      parentUserId: context.parentUserId ?? null,
+      // SUPABASE-FIRST IDENTITY: the Supabase Auth UUID is the authoritative
+      // account identity. `userId` may be that same cloud UUID for anchor-less
+      // sessions (no local users row required); legacy sessions keep their
+      // local id here. `supabaseUserId` is always the cloud UUID when known.
+      supabaseUserId: context.supabaseUserId ?? null,
     };
 
     const token = jwt.sign(payload, SECRET, {

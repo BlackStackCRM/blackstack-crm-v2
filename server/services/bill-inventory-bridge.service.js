@@ -1,5 +1,5 @@
 const { generateId } = require('../utils/generateId');
-const { ValidationError, AppError } = require('../utils/errors');
+const { ValidationError } = require('../utils/errors');
 const CodeGenerator = require('../services/code-generator.service');
 
 /**
@@ -277,7 +277,7 @@ class BillInventoryBridge {
     const valuation = [];
 
     entries.forEach((entry, index) => {
-      const { line, stockItem, quantity, godownId, locationId, batchId, serials } = entry;
+      const { stockItem, quantity, godownId, locationId, batchId, serials } = entry;
 
       // 4a. Voucher line
       const lineId = generateId('ivl');

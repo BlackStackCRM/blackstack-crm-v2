@@ -269,7 +269,6 @@ class DealsController {
   }
 
   async updateStage(req, res, next) {
-    const { AppError } = require('../utils/errors');
     try {
       const { stage_id } = req.body;
       if (!stage_id) throw new ValidationError('stage_id is required');

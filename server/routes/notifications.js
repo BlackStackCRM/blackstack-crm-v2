@@ -2,7 +2,6 @@ const express = require('express');
 const { NotificationsController } = require('../controllers/notifications.controller');
 const { authMiddleware } = require('../middleware/auth');
 const { requirePermission } = require('../middleware/rbac');
-const { errorResponse } = require('../utils/response');
 
 const router = express.Router();
 const controller = new NotificationsController();

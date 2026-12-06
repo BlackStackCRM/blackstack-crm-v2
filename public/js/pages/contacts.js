@@ -76,7 +76,7 @@ window.PageModules.contacts = {
         opt.textContent = t.name || t;
         sel.appendChild(opt);
       });
-    } catch {}
+    } catch { /* intentionally empty */ }
   },
 
   async load() {
@@ -217,7 +217,7 @@ window.PageModules.contacts = {
         const orgRes = await API.get('/organizations/' + (c.organizationId || c.organization_id));
         const org = orgRes?.data || orgRes;
         if (org && org.id) orgSelector.setValue(org);
-      } catch {}
+      } catch { /* intentionally empty */ }
     }
     const orgNewForm = modal.element.querySelector('#contact-org-new-form');
     modal.element.querySelector('#contact-org-new').addEventListener('click', () => {

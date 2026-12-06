@@ -13,7 +13,6 @@ class SearchService {
   }
 
   async globalSearch(query, context) {
-    const term = `%${query.toLowerCase()}%`;
     const results = {
       contacts: [],
       organizations: [],

@@ -7,6 +7,7 @@ class Sidebar {
     this.toggleBtn = document.getElementById('sidebar-toggle');
     this.currentPath = window.location.hash.replace('#', '') || 'dashboard';
     this.items = [
+      { path: 'mother-company', label: 'Mother Company', icon: 'corporate_fare', permission: 'mother_company.view' },
       { path: 'dashboard', label: 'Dashboard', icon: 'dashboard', permission: 'dashboard.view' },
       { path: 'leads', label: 'Leads', icon: 'person_add', permission: 'leads.view' },
       { path: 'contacts', label: 'Contacts', icon: 'contacts', permission: 'contacts.view' },
@@ -41,19 +42,6 @@ class Sidebar {
       { path: 'wallet', label: 'Wallet', icon: 'account_balance_wallet' },
       { path: 'subscriptions', label: 'Subscriptions', icon: 'autorenew', requiresRole: ['platform'] },
       { path: 'storage', label: 'Storage', icon: 'database', requiresRole: ['platform'] },
-      { path: 'customer-tenants', label: 'Customer Tenants', icon: 'groups', requiresCapability: 'viewCustomerTenants' },
-      {
-        path: 'agency-control',
-        label: 'Agency Control',
-        icon: 'account_tree',
-        requiresAnyPermission: 'agency_control.',
-      },
-      {
-        path: 'mother-company',
-        label: 'Mother Company Control',
-        icon: 'corporate_fare',
-        requiresAnyPermission: 'mother_company.',
-      },
     ];
     this.ready = this.init();
   }
@@ -115,18 +103,10 @@ class Sidebar {
       ? window.RolePermissions.normalizeRole(user)
       : (user ? (user.hierarchyRole || this.roleFromLegacy(user)) : null);
     return this.items.map((item) => {
-      if (item.path === 'mother-company') {
-        const allowed = window.RolePermissions
-          ? window.RolePermissions.canViewMotherCompany()
-          : role === 'platform';
-        if (!allowed && !(user && user.email === 'admin@blackstack.local')) return null;
-      }
-      if (item.path === 'agency-control') {
-        const allowed = window.RolePermissions
-          ? window.RolePermissions.canViewAgencyControl()
-          : ['platform', 'agency'].includes(role);
-        if (!allowed) return null;
-      }
+      // Mother Company: visible to platform role OR explicit mother_company.* permission
+      if (item.path === 'mother-company' && !(role === 'platform' || hasPermission('mother_company.view'))) return null;
+      // PHASE 1 (old account architecture removal): the mother-company and
+      // agency-control role gates have been retired.
       if (item.path === 'users' && window.RolePermissions && !window.RolePermissions.canViewUsers()) return null;
       if (item.path === 'users' && role === 'customer_tenant') return null;
       // Customer tenants get the account and appearance tabs only. Their
@@ -145,11 +125,6 @@ class Sidebar {
         return { ...item, children };
       }
       if (!item.requiresAnyPermission) return item;
-      // Always show Mother Company for the super-admin account so it is not
-      // hidden by stale client-side permissions/cache.
-      if (item.path === 'mother-company') {
-        if (user && user.email === 'admin@blackstack.local') return item;
-      }
       return perms.some((p) => p === '*' || String(p).startsWith(item.requiresAnyPermission)) ? item : null;
     }).filter(Boolean);
   }

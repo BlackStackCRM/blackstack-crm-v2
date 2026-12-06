@@ -1,9 +1,7 @@
 const express = require('express');
-const { body, validationResult } = require('express-validator');
 const { CustomerBillController } = require('../controllers/customer-bill.controller');
 const { authMiddleware } = require('../middleware/auth');
 const { requirePermission } = require('../middleware/rbac');
-const { errorResponse } = require('../utils/response');
 
 const router = express.Router();
 const controller = new CustomerBillController();
@@ -27,12 +25,6 @@ const cbWriteOff = [authMiddleware, requirePermission('customer_bills.write_off'
 const cbAllocate = [authMiddleware, requirePermission('customer_bills.allocate')];
 const cbReconcile = [authMiddleware, requirePermission('customer_bills.reconcile')];
 const cbDispute = [authMiddleware, requirePermission('customer_bills.dispute')];
-
-const handle = (req, res, next) => {
-  const errors = validationResult(req);
-  if (!errors.isEmpty()) return res.status(400).json(errorResponse('VALIDATION_ERROR', errors.array().map(e => e.msg).join('; ')));
-  next();
-};
 
 // ─── Specific routes (must come BEFORE /:id to avoid param capture) ───
 // Number & Tax Preview
@@ -197,7 +189,6 @@ const cbBadDebt = [authMiddleware, requirePermission('customer_bills.manage_bad_
 const cbApproveBadDebt = [authMiddleware, requirePermission('customer_bills.approve_bad_debt')];
 const cbRisk = [authMiddleware, requirePermission('customer_bills.view_collection_risk')];
 const cbEscalate = [authMiddleware, requirePermission('customer_bills.manage_escalations')];
-const cbExportColl = [authMiddleware, requirePermission('customer_bills.export_collections')];
 
 // Collections Dashboard
 router.get('/collections/dashboard', cbCollections, controller.getCollectionsDashboard.bind(controller));

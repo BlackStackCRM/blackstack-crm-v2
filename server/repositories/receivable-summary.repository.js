@@ -1,6 +1,7 @@
 const { AccountingBaseRepository } = require('./accounting-base.repository');
 const { generateId } = require('../utils/generateId');
 const { NotFoundError } = require('../utils/errors');
+const { resolveIdentity } = require('../utils/identity');
 
 /**
  * ReceivableSummaryRepository — AR Outstanding, Aging, and Statement engine.
@@ -514,13 +515,14 @@ class ReceivableSummaryRepository extends AccountingBaseRepository {
       [contactId, company, options.billId || null]
     );
 
+    const owner = resolveIdentity(this.conn, ownerId);
     if (assignment) {
       // Reassign
       this.conn.prepare(`
         UPDATE collection_assignments
-        SET owner_id = ?, priority = ?, status = ?, updated_at = ?
+        SET owner_id = ?, supabase_owner_id = ?, priority = ?, status = ?, updated_at = ?
         WHERE id = ?
-      `).run(ownerId, options.priority || 'NORMAL', options.status || 'NEW', now, assignment.id);
+      `).run(owner.userId, owner.supabaseUserId, options.priority || 'NORMAL', options.status || 'NEW', now, assignment.id);
       this._logCollectionAudit(company, userId, 'collection_assignment', assignment.id, 'REASSIGN', null, { owner_id: ownerId });
       return { id: assignment.id, action: 'reassigned' };
     } else {
@@ -528,10 +530,10 @@ class ReceivableSummaryRepository extends AccountingBaseRepository {
       const assignmentId = generateId('ca');
       this.conn.prepare(`
         INSERT INTO collection_assignments
-        (id, company_id, contact_id, bill_id, owner_id, priority, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, company_id, contact_id, bill_id, owner_id, supabase_owner_id, priority, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        assignmentId, company, contactId, options.billId || null, ownerId,
+        assignmentId, company, contactId, options.billId || null, owner.userId, owner.supabaseUserId,
         options.priority || 'NORMAL', options.status || 'NEW', now, now
       );
       this._logCollectionAudit(company, userId, 'collection_assignment', assignmentId, 'ASSIGN', null, { owner_id: ownerId });
@@ -621,13 +623,14 @@ class ReceivableSummaryRepository extends AccountingBaseRepository {
     const now = new Date().toISOString();
     const activityId = generateId('ca');
 
+    const actor = resolveIdentity(this.conn, userId);
     this.conn.prepare(`
       INSERT INTO collection_activities
-      (id, company_id, contact_id, bill_id, assignment_id, user_id, activity_type,
+      (id, company_id, contact_id, bill_id, assignment_id, user_id, supabase_user_id, activity_type,
        activity_date, result, next_action, next_action_date, notes, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      activityId, company, contactId, options.billId || null, options.assignmentId || null, userId,
+      activityId, company, contactId, options.billId || null, options.assignmentId || null, actor.userId, actor.supabaseUserId,
       activityType, options.activityDate || now.split('T')[0], options.result || null,
       options.nextAction || null, options.nextActionDate || null, options.notes || null, now
     );
@@ -771,12 +774,14 @@ class ReceivableSummaryRepository extends AccountingBaseRepository {
       if (!invoice) throw new NotFoundError('Invoice', data.invoice_id);
     }
 
+    const actor = resolveIdentity(this.conn, userId);
+    const owner = resolveIdentity(this.conn, data.owner_id || userId);
     this.conn.prepare(`
-      INSERT INTO customer_disputes (id, company_id, contact_id, bill_id, user_id, reason, disputed_amount, customer_message, internal_notes, status, owner_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?)
-    `).run(disputeId, company, data.contact_id, data.invoice_id || null, userId,
+      INSERT INTO customer_disputes (id, company_id, contact_id, bill_id, user_id, supabase_user_id, reason, disputed_amount, customer_message, internal_notes, status, owner_id, supabase_owner_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?)
+    `).run(disputeId, company, data.contact_id, data.invoice_id || null, actor.userId, actor.supabaseUserId,
       data.reason, data.disputed_amount, data.customer_message || null,
-      data.internal_notes || null, data.owner_id || userId, now, now);
+      data.internal_notes || null, owner.userId, owner.supabaseUserId, now, now);
 
     this._logCollectionAudit(company, userId, 'CustomerDispute', disputeId, 'CREATE', null, data);
     return { dispute_id: disputeId, contact_id: data.contact_id };
@@ -827,10 +832,11 @@ class ReceivableSummaryRepository extends AccountingBaseRepository {
     const validStatuses = ['RESOLVED', 'REJECTED', 'CLOSED', 'IN_REVIEW'];
     if (!validStatuses.includes(data.status)) throw new Error(`Invalid dispute status. Must be one of: ${validStatuses.join(', ')}`);
 
+    const owner = resolveIdentity(this.conn, data.owner_id || dispute.owner_id);
     this.conn.prepare(`
-      UPDATE customer_disputes SET status = ?, resolution_reason = ?, resolution_date = ?, updated_at = ?, owner_id = ?
+      UPDATE customer_disputes SET status = ?, resolution_reason = ?, resolution_date = ?, updated_at = ?, owner_id = ?, supabase_owner_id = ?
       WHERE id = ? AND company_id = ?
-    `).run(data.status, data.resolution_reason || null, now, now, data.owner_id || dispute.owner_id, disputeId, company);
+    `).run(data.status, data.resolution_reason || null, now, now, owner.userId, owner.supabaseUserId, disputeId, company);
 
     this._logCollectionAudit(company, userId, 'CustomerDispute', disputeId, 'RESOLVE',
       { status: dispute.status }, { status: data.status });

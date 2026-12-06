@@ -15,7 +15,6 @@
  */
 const fs = require('fs');
 const path = require('path');
-const os = require('os');
 
 const CATEGORIES = [
   'application', 'database', 'migration', 'backup', 'restore',
@@ -50,8 +49,6 @@ function redact(text) {
   for (const [re, repl] of patterns) s = s.replace(re, repl);
   return s;
 }
-
-function logDir(baseDir) { return baseDir; }
 
 function logPath(baseDir, category, date = new Date()) {
   const p = (n) => String(n).padStart(2, '0');

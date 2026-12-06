@@ -1,8 +1,6 @@
 const { Authorizer } = require('../auth/authorizer');
 const { NotFoundError, ValidationError } = require('../utils/errors');
 const CodeGenerator = require('./code-generator.service');
-const { assertTenantRefs } = require('../utils/tenantScope');
-const { validateCurrency } = require('../utils/currency');
 const { generateId } = require('../utils/generateId');
 
 /**
@@ -39,7 +37,6 @@ class ChartOfAccountsService {
   }
 
   create(data, context) {
-    const repo = this._repo();
     Authorizer.assertPermission(context, 'coa.manage');
     if (!data.name || !data.account_group_id) {
       throw new ValidationError('Account name, and group are required');

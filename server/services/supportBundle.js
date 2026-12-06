@@ -10,8 +10,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
-const { getUserDataRoot, paths, getDatabasePath } = require('../config/userDataPath');
+const { getUserDataRoot, getDatabasePath } = require('../config/userDataPath');
 const { APP_VERSION } = require('../version');
 const { redact } = require('./logManager');
 const { getBackupStatus } = require('./backupService');
@@ -97,7 +96,6 @@ async function generateSupportBundle({ outPath } = {}) {
     // stored (uncompressed) ZIP writer — no external tools, no upload.
     const target = outPath || path.join(os.tmpdir(), `blackstack-support-bundle-${Date.now()}.zip`);
     try {
-      const archiver = require('archiver');
       await zipWithArchiver(tempDir, target);
     } catch {
       zipMinimal(tempDir, target);

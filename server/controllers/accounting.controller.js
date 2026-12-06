@@ -1,8 +1,7 @@
 const { getConn } = require("../utils/db");
 const { evaluateFinancialYearLock } = require('../services/financial-year-policy.service');
 const { generateId } = require("../utils/generateId");
-const { successResponse, paginatedResponse } = require("../utils/response");
-const { getPagination } = require("../utils/helpers");
+const { successResponse } = require("../utils/response");
 const { assertTenantRefs } = require("../utils/tenantScope");
 const { NotFoundError, ValidationError, AppError } = require("../utils/errors");
 const {
@@ -41,7 +40,6 @@ const VALID_ACCOUNT_TYPES = [
   "INCOME",
   "EXPENSE",
 ];
-const VALID_CREDIT_RULES = ["ALLOWED", "BLOCKED", "WARN"];
 
 function getCompanyId(req) {
   return req.user?.companyId || "default";
@@ -425,7 +423,6 @@ class AccountingController {
       // This endpoint creates posting ledgers only. Groups and system accounts are seeded
       // or created through their dedicated flow, never from client-controlled fields.
       const isGroup = false;
-      const canPost = true;
       if (!normalizedGroupId)
         throw new ValidationError(
           "account_group_id is required for ledger accounts",
@@ -685,7 +682,7 @@ class AccountingController {
       if (account.is_system === 1) {
         const critical = ["type", "account_group_id", "code", "is_group", "debit_credit_nature"];
         const attempted = critical.filter((k) =>
-          updates.hasOwnProperty(k) && updates[k] !== account[k],
+          Object.prototype.hasOwnProperty.call(updates, k) && updates[k] !== account[k],
         );
         if (attempted.length > 0)
           throw new ValidationError(
@@ -703,7 +700,7 @@ class AccountingController {
       }
       // Normalize boolean fields to integers for SQLite binding
       // (frontend sends JS booleans, DB expects 0/1)
-      if (updates.hasOwnProperty("is_group")) {
+      if (Object.prototype.hasOwnProperty.call(updates, "is_group")) {
         updates.is_group =
           updates.is_group === true ||
           updates.is_group === "true" ||
@@ -711,7 +708,7 @@ class AccountingController {
             ? 1
             : 0;
       }
-      if (updates.hasOwnProperty("is_active")) {
+      if (Object.prototype.hasOwnProperty.call(updates, "is_active")) {
         updates.is_active =
           updates.is_active === 1 ||
           updates.is_active === "1" ||
@@ -719,7 +716,7 @@ class AccountingController {
             ? 1
             : 0;
       }
-      if (updates.hasOwnProperty("allow_direct_posting")) {
+      if (Object.prototype.hasOwnProperty.call(updates, "allow_direct_posting")) {
         updates.allow_direct_posting =
           updates.allow_direct_posting === 1 ||
           updates.allow_direct_posting === "1" ||
@@ -727,7 +724,7 @@ class AccountingController {
             ? 1
             : 0;
       }
-      if (updates.hasOwnProperty("reconciliation_required")) {
+      if (Object.prototype.hasOwnProperty.call(updates, "reconciliation_required")) {
         updates.reconciliation_required =
           updates.reconciliation_required === 1 ||
           updates.reconciliation_required === "1" ||
@@ -752,7 +749,7 @@ class AccountingController {
       const existingIsGroup = !!account.is_group;
       if (
         usageCount > 0 &&
-        updates.hasOwnProperty("is_group") &&
+        Object.prototype.hasOwnProperty.call(updates, "is_group") &&
         newIsGroup !== existingIsGroup
       ) {
         throw new ValidationError(
@@ -778,7 +775,7 @@ class AccountingController {
       // ── Account Type → Account Group dependency validation on update ──
       // If the account is a ledger (is_group=false) and either type or account_group_id is changing,
       // validate type compatibility between the account type and the group it belongs to.
-      const accountIsGroup = updates.hasOwnProperty("is_group")
+      const accountIsGroup = Object.prototype.hasOwnProperty.call(updates, "is_group")
         ? updates.is_group === true ||
           updates.is_group === "true" ||
           updates.is_group === 1
@@ -828,13 +825,13 @@ class AccountingController {
 
       // ── Prevent changing account type/group on accounts with existing transactions ──
       if (usageCount > 0) {
-        if (updates.hasOwnProperty("type") && updates.type !== account.type) {
+        if (Object.prototype.hasOwnProperty.call(updates, "type") && updates.type !== account.type) {
           throw new ValidationError(
             "Cannot change Account Type of a ledger that has posted transactions. Reclassification workflow required.",
           );
         }
         if (
-          updates.hasOwnProperty("account_group_id") &&
+          Object.prototype.hasOwnProperty.call(updates, "account_group_id") &&
           updates.account_group_id !== account.account_group_id
         ) {
           throw new ValidationError(
@@ -842,7 +839,7 @@ class AccountingController {
           );
         }
         if (
-          updates.hasOwnProperty("debit_credit_nature") &&
+          Object.prototype.hasOwnProperty.call(updates, "debit_credit_nature") &&
           updates.debit_credit_nature !== account.debit_credit_nature
         ) {
           throw new ValidationError(
@@ -1168,14 +1165,6 @@ class AccountingController {
   async listJournalEntries(req, res, next) {
     try {
       const companyId = getCompanyId(req);
-      const options = {
-        companyId,
-        page: parseInt(req.query.page) || 1,
-        limit: parseInt(req.query.limit) || 50,
-        status: req.query.status,
-        from: req.query.from,
-        to: req.query.to,
-      };
       const result = this.journalRepo.search({
         companyId,
         limit: parseInt(req.query.limit) || 50,
@@ -1339,7 +1328,7 @@ class AccountingController {
   async createBudget(req, res, next) {
     try {
       const companyId = getCompanyId(req);
-      const { name, financial_year_id, budget_type, is_active, lines } =
+      const { name, financial_year_id, budget_type, lines } =
         req.body;
       if (!name || !financial_year_id)
         throw new ValidationError("name and financial_year_id are required");
@@ -2335,16 +2324,6 @@ class AccountingController {
   }
 
   // ─── Voucher Management ────────────────────────────────────────────
-  async getVoucher(req, res, next) {
-    try {
-      const companyId = getCompanyId(req);
-      const voucher = await this.voucherRepo.findById(req.params.id, companyId);
-      if (!voucher) throw new NotFoundError("Voucher not found");
-      res.json(successResponse(voucher));
-    } catch (err) {
-      next(err);
-    }
-  }
 
   async createVoucher(req, res, next) {
     try {
@@ -3583,7 +3562,6 @@ class AccountingController {
       amount,
       payment_mode,
       financial_year_id,
-      reference_number,
       contact_id,
     } = data;
 
@@ -3799,8 +3777,6 @@ class AccountingController {
         currency,
         exchange_rate,
         financial_year_id,
-        source_ledger_id,
-        destination_ledger_id,
       } = req.body;
       const voucherNumber = this.voucherRepo.getNextVoucherNumber(
         "CONTRA",
@@ -4142,8 +4118,6 @@ class AccountingController {
       sales_ledger_id,
       amount,
       payment_mode,
-      narration,
-      reference_number,
       financial_year_id,
       contact_id,
     } = data;
@@ -4479,7 +4453,6 @@ class AccountingController {
         financial_year_id,
         sales_ledger_id,
         receiving_ledger_id,
-        amount,
       } = req.body;
       const voucherNumber = this.voucherRepo.getNextVoucherNumber(
         "SALES",
@@ -4890,7 +4863,6 @@ class AccountingController {
       payable_ledger_id,
       payment_mode,
       amount,
-      currency,
       financial_year_id,
       purchase_invoice_number,
       tax_master_id,
@@ -5635,7 +5607,6 @@ class AccountingController {
       contact_id,
       payment_ledger_id,
       payment_mode,
-      currency,
       financial_year_id,
       lines,
       expense_voucher_number,
@@ -5690,7 +5661,6 @@ class AccountingController {
     if (!lines || !Array.isArray(lines) || lines.length === 0) {
       errors.push("At least one expense line is required");
     } else {
-      let lineTotal = 0;
       lines.forEach((line, idx) => {
         const expenseLedgerId = line.expense_ledger_id || line.ledger_id;
         if (!expenseLedgerId) {
@@ -5715,7 +5685,6 @@ class AccountingController {
               );
             }
             // Optionally enforce Expense type (but allow ASSET for pre-payments)
-            lineTotal += parseFloat(line.amount) || 0;
           }
         }
         const amt = parseFloat(line.amount);
@@ -5990,7 +5959,6 @@ class AccountingController {
           .status(400)
           .json({ success: false, data: { valid: false, errors } });
 
-      const totals = this._calculateExpenseTotals(req.body.lines || []);
       const voucherNumber = this.voucherRepo.getNextVoucherNumber(
         "EXPENSE",
         companyId,
@@ -6411,7 +6379,6 @@ class AccountingController {
       sales_return_ledger_id,
       receivable_ledger_id,
       amount,
-      credit_note_type,
       lines,
       reference_number,
       tax_master_id,
@@ -6866,7 +6833,6 @@ class AccountingController {
           .status(400)
           .json({ success: false, data: { valid: false, errors } });
 
-      const totals = this._calculateCreditNoteTotals(req.body.lines || []);
       const voucherNumber = this.voucherRepo.getNextVoucherNumber(
         "CREDIT_NOTE",
         companyId,
@@ -7443,12 +7409,10 @@ class AccountingController {
     if (!lines || !Array.isArray(lines) || lines.length === 0) {
       errors.push("At least one line is required");
     } else {
-      let lineTotal = 0;
       lines.forEach((l, idx) => {
         const amt = parseFloat(l.line_total) || parseFloat(l.amount) || 0;
         if (amt <= 0)
           errors.push(`Line ${idx + 1}: Amount must be greater than zero`);
-        lineTotal += amt;
       });
     }
 
@@ -7687,7 +7651,6 @@ class AccountingController {
           .status(400)
           .json({ success: false, data: { valid: false, errors } });
 
-      const totals = this._calculateDebitNoteTotals(req.body.lines || []);
       const voucherNumber = this.voucherRepo.getNextVoucherNumber(
         "DEBIT_NOTE",
         companyId,
@@ -8383,41 +8346,6 @@ class AccountingController {
     }
   }
 
-  async getBill(req, res, next) {
-    try {
-      const companyId = getCompanyId(req);
-      const bill = await this.billRepo.findById(req.params.id, companyId);
-      if (!bill) throw new NotFoundError("Bill not found");
-      const items = this.billRepo.conn.all(
-        "SELECT * FROM bill_items WHERE bill_id = ?",
-        [bill.id],
-      );
-      res.json(successResponse({ ...bill, items }));
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  async listBills(req, res, next) {
-    try {
-      const companyId = getCompanyId(req);
-      const options = {
-        companyId,
-        type: req.query.type,
-        status: req.query.status,
-        page: parseInt(req.query.page) || 1,
-        limit: parseInt(req.query.limit) || 50,
-        from: req.query.from,
-        to: req.query.to,
-        q: req.query.q,
-      };
-      const result = await this.billRepo.search(options);
-      res.json(successResponse(result));
-    } catch (err) {
-      next(err);
-    }
-  }
-
   // ─── Payments ──────────────────────────────────────────────────────
   async recordPayment(req, res, next) {
     try {
@@ -8429,13 +8357,11 @@ class AccountingController {
         payment_date,
         payment_method,
         notes,
-        allocations,
       } = req.body;
       if (!amount || !payment_date)
         throw new ValidationError("amount and payment_date are required");
 
       const userId = req.user?.userId || req.user?.id || "system";
-      const now = new Date().toISOString();
       let paymentId;
       const tx = this.billRepo.conn.transaction(() => {
         paymentId = generateId("pym");
@@ -8464,10 +8390,6 @@ class AccountingController {
         );
         const arAccount = this.coaRepo.conn.get(
           `SELECT * FROM accounts WHERE company_id = ? AND type = 'ASSET' AND (code LIKE '1300%' OR code LIKE '1003%' OR name LIKE '%Receivable%') LIMIT 1`,
-          [companyId],
-        );
-        const apAccount = this.coaRepo.conn.get(
-          `SELECT * FROM accounts WHERE company_id = ? AND type = 'LIABILITY' AND (code LIKE '2110%' OR code LIKE '2001%' OR name LIKE '%Payable%') LIMIT 1`,
           [companyId],
         );
 
@@ -8651,24 +8573,6 @@ class AccountingController {
     }
   }
 
-  async listPayables(req, res, next) {
-    try {
-      const companyId = getCompanyId(req);
-      const options = {
-        companyId,
-        organizationId: req.query.organization_id,
-        status: req.query.status,
-        limit: parseInt(req.query.limit) || 50,
-        startDate: req.query.from,
-        endDate: req.query.to,
-      };
-      const result = this.payableRepo.search(options);
-      res.json(successResponse(result));
-    } catch (err) {
-      next(err);
-    }
-  }
-
   async getReceivable(req, res, next) {
     try {
       const companyId = getCompanyId(req);
@@ -8688,24 +8592,6 @@ class AccountingController {
       const companyId = getCompanyId(req);
       const aging = this.receivableRepo.getAgingSummary(companyId);
       res.json(successResponse(aging));
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  async listPayables(req, res, next) {
-    try {
-      const companyId = getCompanyId(req);
-      const options = {
-        companyId,
-        organizationId: req.query.organization_id,
-        status: req.query.status,
-        limit: parseInt(req.query.limit) || 50,
-        startDate: req.query.from,
-        endDate: req.query.to,
-      };
-      const result = this.payableRepo.search(options);
-      res.json(successResponse(result));
     } catch (err) {
       next(err);
     }
@@ -8944,7 +8830,6 @@ class AccountingController {
       );
 
       const customers = [];
-      const today = new Date().toISOString().slice(0, 10);
 
       for (const { contact_id } of customerRows) {
         const result = this._getCustomerOutstanding(companyId, contact_id, {
@@ -9174,15 +9059,6 @@ class AccountingController {
       // Get opening balance from opening_balance table or first transaction before period
       let openingBalance = 0;
       if (asOfDate) {
-        const obResult = this._getCustomerOutstanding(companyId, contactId, {
-          asOfDate: null,
-          financialYearId: null,
-        });
-        // Opening balance is everything before asOfDate
-        const preResult = this._getCustomerOutstanding(companyId, contactId, {
-          asOfDate: null,
-          financialYearId: null,
-        });
         // Recalculate opening as of the day before
         const obRows = this.voucherRepo.conn.all(
           `
@@ -9431,11 +9307,6 @@ class AccountingController {
         }
 
         // Check invoice has remaining balance
-        const invoiceResult = this._getCustomerOutstanding(
-          companyId,
-          invoice.contact_id,
-        );
-        // Calculate invoice-specific outstanding
         const invoiceOutstanding = this._getInvoiceOutstanding(
           invoice.id,
           companyId,
@@ -9919,7 +9790,6 @@ class AccountingController {
       remaining -= allocated;
     }
 
-    const today = new Date().toISOString().slice(0, 10);
     const overdueAmount =
       aging["1_30"] +
       aging["31_60"] +
@@ -11359,8 +11229,6 @@ class AccountingController {
   async getBankTransactions(req, res, next) {
     try {
       const companyId = getCompanyId(req);
-      const from = req.query.from || null;
-      const to = req.query.to || null;
       // Resolve bank_account_id to gl_account_id
       const bankAccount = this.journalRepo.conn.get(
         "SELECT gl_account_id FROM bank_accounts WHERE id = ? AND company_id = ?",
@@ -13945,7 +13813,6 @@ class AccountingController {
         const id = generateId("yec");
         const closingVoucherId = generateId("vch");
         const closingJeId = generateId("je");
-        const carryFwdVoucherId = generateId("vch");
         const carryFwdJeId = generateId("je");
 
         // Get P&L
@@ -14129,7 +13996,6 @@ class AccountingController {
 
         // Create carry-forward JE (balance sheet accounts carry forward — no actual posting needed,
         // just a marker that B/S accounts are carried forward to next FY)
-        const carryFwdNotes = [];
 
         // Update year_end_closings record
         this.journalRepo.conn

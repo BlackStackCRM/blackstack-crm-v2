@@ -250,10 +250,10 @@ class AgencyService {
     const total = this.db.get(`SELECT COUNT(*) AS c FROM agencies WHERE ${clauses}`, params).c;
     const rows = this.db.all(
       `SELECT id, agency_code, name, legal_name, contact_name, contact_email, contact_phone,
-              city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at
-       FROM agencies WHERE ${clauses}
-       ORDER BY datetime(created_at) DESC, id DESC
-       LIMIT ? OFFSET ?`,
+               city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at
+        FROM agencies WHERE ${clauses}
+        ORDER BY datetime(created_at) DESC, id DESC
+        LIMIT ? OFFSET ?`,
       [...params, Math.min(Number(limit) || 50, 200), Math.max(Number(offset) || 0, 0)],
     );
 
@@ -292,24 +292,28 @@ class AgencyService {
     return getSupabaseClient();
   }
 
-  async listFromSupabase({ providerCompanyId, search, status, isActive, limit = 50, offset = 0 } = {}) {
-    const { isConfigured, getSupabaseClient } = require('../config/supabase');
+  /**
+   * Get a Supabase client with service role key for Mother Company operations.
+   * Returns null if not available (desktop builds).
+   */
+  async _motherCompanyClient() {
+    const { getServiceRoleClient } = require('../config/supabase');
+    return getServiceRoleClient();
+  }
+
+  async listFromSupabase({ providerCompanyId, search, status, isActive, limit = 50, offset = 0, client } = {}) {
+    const { isConfigured } = require('../config/supabase');
     if (!isConfigured()) {
       throw new Error('Supabase not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing).');
     }
-    const client = await this._userScopedClient();
+    const supabaseClient = client || await this._userScopedClient();
 
     const lim = Math.min(Number(limit) || 50, 200);
     const off = Math.max(Number(offset) || 0, 0);
 
-    // FIX (UUID namespace): the local company id is a slug (e.g. 'default'), but
-    // the cloud column is a UUID. Map the local id to its deterministic cloud
-    // UUID (same value on every device) instead of querying with 'default',
-    // which can never match a UUID column.
-    const { localIdToCloudUuid } = require('./supabase.service');
-    const cloudProviderCompanyId = /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(String(providerCompanyId || ''))
-      ? providerCompanyId
-      : localIdToCloudUuid(providerCompanyId);
+    // provider_company_id in Supabase is stored as the local company slug (e.g. 'default'),
+    // not as a UUID. Use it directly without localIdToCloudUuid mapping.
+    const cloudProviderCompanyId = providerCompanyId;
 
     // Build the count query — must apply the same base filter as the data query.
     let countQ = client
@@ -360,20 +364,20 @@ class AgencyService {
    * Fetch a single agency by UUID from Supabase.
    * Throws if not found or Supabase is unavailable.
    */
-  async getByIdFromSupabase(id) {
+  async getByIdFromSupabase(id, client) {
     const { isConfigured, getSupabaseClient } = require('../config/supabase');
     if (!isConfigured()) {
       throw new Error('Supabase not configured');
     }
-    const client = getSupabaseClient();
-    let { data, error } = await client
+    const supabaseClient = client || getSupabaseClient();
+    let { data, error } = await supabaseClient
       .from('agencies')
       .select('id, company_id, provider_company_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, address, city, state, country, pincode, status, is_active, activated_at, suspended_at, created_at, updated_at')
       .eq('id', id)
       .limit(1);
 
     if (error || !data || data.length === 0) {
-      const byCode = await client
+      const byCode = await supabaseClient
         .from('agencies')
         .select('id, company_id, provider_company_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, address, city, state, country, pincode, status, is_active, activated_at, suspended_at, created_at, updated_at')
         .eq('agency_code', id)
@@ -393,11 +397,11 @@ class AgencyService {
   listAdministrators(agencyId) {
     return this.db.all(
       `SELECT a.id, a.user_id, a.role_code, a.status, a.assigned_at, a.revoked_at,
-              u.full_name, u.email, u.username, u.status AS user_status
-       FROM agency_administrators a
-       LEFT JOIN users u ON u.id = a.user_id
-       WHERE a.agency_id = ?
-       ORDER BY a.assigned_at DESC`,
+               u.full_name, u.email, u.username, u.status AS user_status
+        FROM agency_administrators a
+        LEFT JOIN users u ON u.id = a.user_id
+        WHERE a.agency_id = ?
+        ORDER BY a.assigned_at DESC`,
       [agencyId],
     );
   }
@@ -409,6 +413,101 @@ class AgencyService {
        ORDER BY datetime(changed_at) DESC`,
       [agencyId],
     );
+  }
+
+  /**
+   * List administrators for an agency directly from Supabase.
+   * Uses the cloud agency UUID (not local ID).
+   */
+  async listAdministratorsFromSupabase(cloudAgencyId, client) {
+    const { isConfigured } = require('../config/supabase');
+    if (!isConfigured()) {
+      throw new Error('Supabase not configured');
+    }
+    const supabaseClient = client || await this._userScopedClient();
+    // agency_administrators has: id, agency_id, company_id, user_id, role_code, assigned_by, assigned_at, revoked_at, revoked_by, status
+    // No FK to profiles - query separately
+    const { data, error } = await supabaseClient
+      .from('agency_administrators')
+      .select('id, agency_id, user_id, role_code, status, assigned_at, revoked_at')
+      .eq('agency_id', cloudAgencyId)
+      .order('assigned_at', { ascending: false });
+    if (error) {
+      throw new Error(error.message || 'Supabase administrators query failed');
+    }
+    
+    // Enrich with profiles and supabase_users
+    const result = await Promise.all((data || []).map(async (row) => {
+      let fullName = null;
+      let email = null;
+      let username = null;
+      
+      // Get profile info
+      const { data: profile } = await supabaseClient
+        .from('profiles')
+        .select('username')
+        .eq('user_id', row.user_id)
+        .limit(1);
+      if (profile && profile[0]) {
+        fullName = profile[0].username;
+        username = profile[0].username;
+      }
+      
+      // Get email from supabase_users
+      const { data: su } = await supabaseClient
+        .from('supabase_users')
+        .select('email')
+        .eq('id', row.user_id)
+        .limit(1);
+      if (su && su[0]) {
+        email = su[0].email;
+      }
+      
+      return {
+        id: row.id,
+        agency_id: row.agency_id,
+        user_id: row.user_id,
+        role_code: row.role_code,
+        status: row.status,
+        assigned_at: row.assigned_at,
+        revoked_at: row.revoked_at,
+        full_name: fullName,
+        email: email,
+        username: username,
+      };
+    }));
+    
+    return result;
+  }
+
+  /**
+   * List status history for an agency directly from Supabase.
+   * Uses the cloud agency UUID (not local ID).
+   */
+  async statusHistoryFromSupabase(cloudAgencyId, client) {
+    const { isConfigured } = require('../config/supabase');
+    if (!isConfigured()) {
+      throw new Error('Supabase not configured');
+    }
+    const supabaseClient = client || await this._userScopedClient();
+    const { data, error } = await supabaseClient
+      .from('agency_status_history')
+      .select('id, agency_id, from_status, to_status, reason, changed_by, changed_at')
+      .eq('agency_id', cloudAgencyId)
+      .order('changed_at', { ascending: false });
+    if (error) {
+      throw new Error(error.message || 'Supabase status history query failed');
+    }
+    // Map columns to expected names for compatibility
+    return (data || []).map(row => ({
+      id: row.id,
+      agency_id: row.agency_id,
+      status: row.to_status,
+      previous_status: row.from_status,
+      reason: row.reason,
+      changed_by: row.changed_by,
+      changed_at: row.changed_at,
+    }));
   }
 
   /**
@@ -446,38 +545,37 @@ class AgencyService {
    *
    * Uses the same provider-company scoping and deterministic local-id -> cloud
    * UUID mapping as listFromSupabase(). Throws when Supabase is not configured
-   * or a query fails, so the caller can fall back to local stats instead of
-   * reporting fabricated zeros.
-   */
-  async statsFromSupabase(providerCompanyId) {
-    const { isConfigured, getSupabaseClient } = require('../config/supabase');
-    if (!isConfigured()) {
-      throw new Error('Supabase not configured (SUPABASE_URL / SUPABASE_ANON_KEY missing).');
-    }
-    const { localIdToCloudUuid } = require('./supabase.service');
-    const cloudProviderCompanyId = /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(String(providerCompanyId || ''))
-      ? providerCompanyId
-      : localIdToCloudUuid(providerCompanyId);
-    const client = await this._userScopedClient();
+* or a query fails, so the caller can fall back to local stats instead of
+    * reporting fabricated zeros.
+    */
+   async statsFromSupabase(providerCompanyId, client) {
+     const { isConfigured } = require('../config/supabase');
+     if (!isConfigured()) {
+       throw new Error('Supabase not configured (SUPABASE_URL / SUPABASE_ANON_KEY missing).');
+     }
+     // provider_company_id in Supabase is stored as the local company slug (e.g. 'default'),
+     // not as a UUID. Use it directly without localIdToCloudUuid mapping.
+     const cloudProviderCompanyId = providerCompanyId;
+     const supabaseClient = client || await this._userScopedClient();
 
-    const { data, error } = await client
-      .from('agencies')
-      .select('status')
-      .eq('provider_company_id', cloudProviderCompanyId);
-    if (error) throw new Error(error.message || 'Supabase stats query failed');
+     const { data, error } = await supabaseClient
+       .from('agencies')
+       .select('status')
+       .eq('provider_company_id', cloudProviderCompanyId);
+     if (error) throw new Error(error.message || 'Supabase stats query failed');
 
-    const counts = { PENDING: 0, ACTIVE: 0, SUSPENDED: 0, TERMINATED: 0 };
-    for (const r of (data || [])) {
-      if (counts[r.status] !== undefined) counts[r.status] += 1;
-    }
-    const total = Object.values(counts).reduce((a, b) => a + b, 0);
+     const counts = { PENDING: 0, ACTIVE: 0, SUSPENDED: 0, TERMINATED: 0 };
+     for (const r of (data || [])) {
+       if (counts[r.status] !== undefined) counts[r.status] += 1;
+     }
+     const total = Object.values(counts).reduce((a, b) => a + b, 0);
 
-    const { count, error: adminErr } = await client
-      .from('agency_administrators')
-      .select('id, agencies!inner(provider_company_id)', { count: 'exact', head: true })
-      .eq('status', 'ACTIVE')
-      .eq('agencies.provider_company_id', cloudProviderCompanyId);
-    if (adminErr) throw new Error(adminErr.message || 'Supabase admin stats query failed');
+     const { count, error: adminErr } = await supabaseClient
+       .from('agency_administrators')
+       .select('id, agencies!inner(provider_company_id)', { count: 'exact', head: true })
+       .eq('status', 'ACTIVE')
+       .eq('agencies.provider_company_id', cloudProviderCompanyId);
+     if (adminErr) throw new Error(adminErr.message || 'Supabase admin stats query failed');
 
     return {
       totalAgencies: total,
@@ -618,6 +716,231 @@ class AgencyService {
     return agency;
   }
 
+  /**
+   * Create an agency in Supabase FIRST (authoritative), then create local mirror.
+   * This is the Supabase-authoritative replacement for createAgency().
+   * If Supabase creation fails, the error is propagated — no local record is created.
+   */
+  async createAgencySupabaseFirst({ payload, actor, providerCompanyId, req }) {
+    const clean = AgencyService.validateAgencyInput(payload);
+    const code = payload.agency_code ? AgencyService.validateAgencyCode(payload.agency_code) : null;
+
+    // Check for duplicate code in Supabase
+    if (code) {
+      const { isConfigured, getSupabaseClient } = require('../config/supabase');
+      if (isConfigured()) {
+        const client = getSupabaseClient();
+        const { data, error } = await client
+          .from('agencies')
+          .select('id')
+          .eq('agency_code', code)
+          .limit(1);
+        if (error) throw new Error(error.message || 'Supabase duplicate check failed');
+        if (data && data.length > 0) {
+          throw new ValidationError('Agency validation failed.', {
+            agency_code: `Agency code "${code}" is already in use.`,
+          });
+        }
+      }
+    }
+
+    // Generate deterministic cloud UUID from local-style ID
+    const { localIdToCloudUuid } = require('./supabase.service');
+    const agencyId = generateId('agy');
+    const cloudAgencyId = localIdToCloudUuid(agencyId);
+    const agencyCompanyId = `company_${agencyId}`;
+    const cloudCompanyId = localIdToCloudUuid(agencyCompanyId);
+    const finalCode = code || `AGY-${agencyId.slice(-8).toUpperCase()}`;
+    const cloudProviderCompanyId = /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(String(providerCompanyId || ''))
+      ? providerCompanyId
+      : localIdToCloudUuid(providerCompanyId);
+
+    const now = new Date().toISOString();
+
+    // 1. Create agency in Supabase (authoritative)
+    const { isConfigured, getSupabaseClient } = require('../config/supabase');
+    if (!isConfigured()) {
+      throw new Error('Supabase not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing).');
+    }
+    const client = getSupabaseClient();
+
+    const agencyPayload = {
+      id: cloudAgencyId,
+      company_id: cloudCompanyId,
+      provider_company_id: cloudProviderCompanyId,
+      agency_code: finalCode,
+      name: clean.name,
+      legal_name: clean.legal_name,
+      contact_name: clean.contact_name,
+      contact_email: clean.contact_email,
+      contact_phone: clean.contact_phone,
+      address: clean.address,
+      city: clean.city,
+      state: clean.state,
+      country: clean.country || 'India',
+      pincode: clean.pincode,
+      status: AGENCY_STATUS.PENDING,
+      is_active: 0,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const { error: agencyError } = await client.from('agencies').insert([agencyPayload]);
+    if (agencyError) {
+      throw new Error(agencyError.message || 'Supabase agency creation failed');
+    }
+
+    // 2. Create company record in Supabase (agency's own tenant)
+    const companyPayload = {
+      id: cloudCompanyId,
+      name: clean.name,
+      status: 'ACTIVE',
+      created_at: now,
+      updated_at: now,
+    };
+    const { error: companyError } = await client.from('companies').insert([companyPayload]);
+    if (companyError) {
+      // Rollback agency
+      await client.from('agencies').delete().eq('id', cloudAgencyId);
+      throw new Error(companyError.message || 'Supabase company creation failed');
+    }
+
+    // 3. Create local mirror (operational only)
+    const localAgency = this.db.transaction(() => {
+      this.db.run(
+        'INSERT INTO companies (id, name, status) VALUES (?,?,?)',
+        [agencyCompanyId, clean.name, 'ACTIVE'],
+      );
+
+      this.db.run(
+        `INSERT INTO agencies (id, company_id, provider_company_id, agency_code, name, legal_name,
+                              contact_name, contact_email, contact_phone, address, city, state,
+                              country, pincode, status, is_active, created_by)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        [
+          agencyId, agencyCompanyId, providerCompanyId, finalCode, clean.name, clean.legal_name, clean.contact_name,
+          clean.contact_email, clean.contact_phone, clean.address, clean.city, clean.state,
+          clean.country, clean.pincode, AGENCY_STATUS.PENDING, 0, actor ? actor.id : null,
+        ],
+      );
+
+      this.recordStatusChange(agencyId, null, AGENCY_STATUS.PENDING, 'Agency created', actor ? actor.id : null);
+
+      // Seed trial subscription for local operational compatibility
+      try {
+        const plan = this.db.get(
+          "SELECT id, name FROM subscription_plans ORDER BY rowid LIMIT 1",
+        );
+        const trialDays = 14;
+        const startsAt = now;
+        const expiresAt = new Date(Date.now() + trialDays * 24 * 60 * 60 * 1000).toISOString();
+        this.db.run(
+          `INSERT INTO subscriptions
+             (id, company_id, account_type, plan_id, plan_name, amount_minor,
+              duration_days, starts_at, expires_at, status, payment_status,
+              auto_renew, assigned_by, end_date)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [
+            generateId('sub'),
+            agencyCompanyId,
+            'agency',
+            plan ? plan.id : null,
+            plan ? plan.name : 'Trial',
+            0,
+            trialDays,
+            startsAt,
+            expiresAt,
+            'ACTIVE',
+            'PAID',
+            0,
+            actor ? actor.id : null,
+            expiresAt.slice(0, 10) + 'T23:59:59.999Z',
+          ],
+        );
+      } catch (trialErr) {
+        console.warn('[agency] trial subscription seed failed:', trialErr.message);
+      }
+
+      this.audit({
+        actorId: actor ? actor.id : null,
+        companyId: providerCompanyId,
+        action: 'AGENCY_CREATED',
+        entityType: 'AGENCY',
+        entityId: agencyId,
+        newValues: { agency_code: finalCode, name: clean.name, status: AGENCY_STATUS.PENDING },
+        req,
+      });
+
+      return this.findById(agencyId);
+    })();
+
+    return localAgency;
+  }
+
+  /**
+   * Update an agency in Supabase FIRST (authoritative), then update local mirror.
+   * Accepts either a cloud UUID or a local ID. Resolves to cloud UUID via agency_code.
+   */
+  async updateAgencySupabaseFirst(id, { payload, actor, providerCompanyId, req }) {
+    const clean = AgencyService.validateAgencyInput(payload);
+
+    // Resolve to cloud UUID
+    let cloudAgencyId = id;
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!uuidRe.test(id)) {
+      // Assume it's an agency_code, look up in Supabase
+      const { isConfigured, getSupabaseClient } = require('../config/supabase');
+      if (isConfigured()) {
+        const client = getSupabaseClient();
+        const { data, error } = await client
+          .from('agencies')
+          .select('id')
+          .eq('agency_code', id)
+          .limit(1);
+        if (error) throw new Error(error.message || 'Supabase lookup failed');
+        if (data && data[0]) cloudAgencyId = data[0].id;
+      }
+    }
+
+    // 1. Update in Supabase (authoritative)
+    const { isConfigured, getSupabaseClient } = require('../config/supabase');
+    if (!isConfigured()) {
+      throw new Error('Supabase not configured');
+    }
+    const client = getSupabaseClient();
+
+    const updates = {};
+    for (const f of WRITABLE_FIELDS) {
+      if (clean[f] !== undefined) updates[f] = clean[f];
+    }
+    if (Object.keys(updates).length === 0) {
+      // No writable fields changed, but we still need to return the agency
+      const agency = await this.getByIdFromSupabase(cloudAgencyId);
+      return agency;
+    }
+    updates.updated_at = new Date().toISOString();
+
+    const { error } = await client
+      .from('agencies')
+      .update(updates)
+      .eq('id', cloudAgencyId);
+    if (error) {
+      throw new Error(error.message || 'Supabase agency update failed');
+    }
+
+    // 2. Update local mirror (operational only)
+    // Resolve local ID by agency_code
+    const supabaseAgency = await this.getByIdFromSupabase(cloudAgencyId);
+    let localId = id;
+    if (supabaseAgency && supabaseAgency.agency_code) {
+      const localByCode = this.findByCode(supabaseAgency.agency_code);
+      if (localByCode) localId = localByCode.id;
+    }
+
+    const localAgency = this.updateAgency(localId, { payload, actor, providerCompanyId, req });
+    return localAgency;
+  }
+
   updateAgency(id, { payload, actor, providerCompanyId, req }) {
     const agency = this.getForCompany(id, providerCompanyId);
     const clean = AgencyService.validateAgencyInput({ ...agency, ...payload });
@@ -702,9 +1025,109 @@ class AgencyService {
         req,
       });
       const updated = this.findById(id);
-      try { this._syncAgencyToCloud(this.db, updated, actor); } catch {}
+      try { this._syncAgencyToCloud(this.db, updated, actor); } catch (e) {
+        console.warn('[SYNC] changeStatus sync failed:', e.message);
+      }
       return updated;
     })();
+  }
+
+  /**
+   * Change agency status in Supabase FIRST (authoritative), then update local mirror.
+   * Accepts either a cloud UUID or a local ID/agency_code.
+   */
+  async changeStatusSupabaseFirst(id, { status, reason, actor, providerCompanyId, req }) {
+    if (!Object.values(AGENCY_STATUS).includes(status)) {
+      throw new ValidationError(`Unknown agency status "${status}".`);
+    }
+    if (status === AGENCY_STATUS.SUSPENDED && (!reason || !String(reason).trim())) {
+      throw new ValidationError('A reason is required to suspend an agency.');
+    }
+
+    // Resolve to cloud UUID
+    let cloudAgencyId = id;
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!uuidRe.test(id)) {
+      const { isConfigured, getSupabaseClient } = require('../config/supabase');
+      if (isConfigured()) {
+        const client = getSupabaseClient();
+        const { data, error } = await client
+          .from('agencies')
+          .select('id, status')
+          .eq('agency_code', id)
+          .limit(1);
+        if (error) throw new Error(error.message || 'Supabase lookup failed');
+        if (data && data[0]) {
+          cloudAgencyId = data[0].id;
+          // Validate transition using cloud status
+          AgencyService.assertTransition(data[0].status, status);
+        }
+      }
+    } else {
+      // Validate transition using cloud status
+      const cloudAgency = await this.getByIdFromSupabase(cloudAgencyId);
+      AgencyService.assertTransition(cloudAgency.status, status);
+    }
+
+    const isActive = status === AGENCY_STATUS.ACTIVE ? 1 : 0;
+    const now = new Date().toISOString();
+
+    // 1. Update in Supabase (authoritative)
+    const { isConfigured, getSupabaseClient } = require('../config/supabase');
+    if (!isConfigured()) {
+      throw new Error('Supabase not configured');
+    }
+    const client = getSupabaseClient();
+
+    const updates = {
+      status,
+      is_active: isActive,
+      updated_at: now,
+    };
+    if (status === AGENCY_STATUS.ACTIVE) updates.activated_at = now;
+    if (status === AGENCY_STATUS.SUSPENDED || status === AGENCY_STATUS.TERMINATED) {
+      updates.suspended_at = now;
+      if (status === AGENCY_STATUS.SUSPENDED) updates.suspended_reason = reason ? String(reason).trim() : null;
+    }
+
+    const { error } = await client
+      .from('agencies')
+      .update(updates)
+      .eq('id', cloudAgencyId);
+    if (error) {
+      throw new Error(error.message || 'Supabase agency status update failed');
+    }
+
+    // 2. Insert status history in Supabase
+    const { localIdToCloudUuid } = require('./supabase.service');
+    const historyId = localIdToCloudUuid(generateId('ash'));
+    const historyPayload = {
+      id: historyId,
+      agency_id: cloudAgencyId,
+      status,
+      previous_status: null, // We don't have the previous status from Supabase easily, but it's in the history
+      changed_by: actor ? actor.id : null,
+      changed_at: now,
+    };
+    // Note: previous_status would require a prior read; we skip for simplicity as the local mirror will have it
+    const { error: historyError } = await client
+      .from('agency_status_history')
+      .insert([historyPayload]);
+    if (historyError) {
+      console.warn('[mother-company] Supabase status history insert failed:', historyError.message);
+    }
+
+    // 3. Update local mirror (operational only)
+    // Resolve local ID by agency_code
+    const supabaseAgency = await this.getByIdFromSupabase(cloudAgencyId);
+    let localId = id;
+    if (supabaseAgency && supabaseAgency.agency_code) {
+      const localByCode = this.findByCode(supabaseAgency.agency_code);
+      if (localByCode) localId = localByCode.id;
+    }
+
+    const localAgency = await this.changeStatus(localId, { status, reason, actor, providerCompanyId, req });
+    return localAgency;
   }
 
   async _findSupabaseAgency(client, idOrCode) {
@@ -1062,13 +1485,13 @@ class AgencyService {
   auditHistory(providerCompanyId, { limit = 50 } = {}) {
     return this.db.all(
       `SELECT id, user_id, action, entity_type, entity_id, old_values_json, new_values_json,
-              ip_address, created_at
-       FROM audit_logs
-       WHERE company_id = ? AND (
-         action LIKE 'AGENCY_%' OR action LIKE '%MOTHER_COMPANY%'
-       )
-       ORDER BY datetime(created_at) DESC, id DESC
-       LIMIT ?`,
+               ip_address, created_at
+        FROM audit_logs
+        WHERE company_id = ? AND (
+          action LIKE 'AGENCY_%' OR action LIKE '%MOTHER_COMPANY%'
+        )
+        ORDER BY datetime(created_at) DESC, id DESC
+        LIMIT ?`,
       [providerCompanyId, Math.min(Number(limit) || 50, 200)],
     );
   }

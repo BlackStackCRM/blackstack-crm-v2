@@ -11,7 +11,6 @@
 (function () {
   'use strict';
 
-  const CURRENCY = '₹';
   const THIRTY = 30; // debounce ms for search
 
   // ─── Field definitions for each master type ───────────────────
@@ -45,15 +44,6 @@
     manufacturing_date: 'Manufacturing Date', expiry_date: 'Expiry Date',
     serial_number_tracking: 'Serial Number Tracking', godown_wise_stock: 'Godown-wise Stock',
     location_wise_stock: 'Location-wise Stock', batch_wise_stock_mgmt: 'Batch-wise Stock',
-  };
-
-  // ─── Master table name mapping (frontend key -> DB table name) ──
-  const MASTER_TABLE_MAP = {
-    stock_groups: 'stock_groups', stock_categories: 'stock_categories', stock_items: 'stock_items',
-    godowns: 'godowns', locations: 'locations', batches: 'batches',
-    brands: 'brands', models: 'models', colours: 'colours', sizes: 'sizes', styles: 'styles',
-    rate: 'rate', price_levels: 'price_levels',
-    alternate_units: 'alternate_units', units_of_measure: 'units_of_measure',
   };
 
   // ─── API endpoint mapping (paths relative to /api prefix; API.get() adds it) ──────────────────────────────
@@ -616,7 +606,7 @@
                     ${categoryOptions}
                   </select>
                   ${resolvedCategory ? `<p class="text-xs text-on-surface-variant/60 mt-1">Current: ${resolvedCategory}</p>` : ''}
-                  ${!hasCategories ? `<p class="text-xs text-on-surface-variant/60 mt-1\">No Stock Categories found. Create one under a Stock Group first.</p>` : ''}
+                  ${!hasCategories ? `<p class="text-xs text-on-surface-variant/60 mt-1">No Stock Categories found. Create one under a Stock Group first.</p>` : ''}
                 </div>
                 <div class="col-span-2">
                   <label class="${this.labelCls}">Description</label>
@@ -984,7 +974,6 @@
       async openForm(row = null) {
         const isEdit = !!row;
         const p = row || {};
-        const si = p;
         const currencySymbol = '₹';
 
         // Build dropdown options from master tables
@@ -1602,7 +1591,7 @@
           }]
         };
         try {
-          const res = await API.post('/inventory/vouchers', payload);
+          await API.post('/inventory/vouchers', payload);
           Toast.success('Draft saved');
           modal.close();
           this.load();

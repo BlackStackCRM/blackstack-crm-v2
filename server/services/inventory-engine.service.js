@@ -1,6 +1,4 @@
 const { generateId } = require('../utils/generateId');
-const { ValidationError, NotFoundError, AppError } = require('../utils/errors');
-const CodeGenerator = require('../services/code-generator.service');
 
 /**
  * InventoryEngine — the single authoritative inventory transaction engine.

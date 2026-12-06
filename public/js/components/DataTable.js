@@ -162,7 +162,7 @@ class DataTable {
           const row = actionBtn.closest('tr');
           const index = parseInt(row.dataset.index);
           if (this.config.rowActions) {
-            this.config.rowActions(this.config.data[index], index);
+            this.config.rowActions(this.config.data[index], index, e);
           }
         }
         const tr = e.target.closest('tr');
