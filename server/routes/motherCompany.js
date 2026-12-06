@@ -1,0 +1,609 @@
+/**
+ * MOTHER COMPANY / DISTRIBUTION AGENCY ROUTES — Phase 1
+ *
+ * Every route below is guarded on the server by BOTH:
+ *   1. authMiddleware                 — a valid, unexpired, live session; and
+ *   2. requireMotherCompany(<code>)   — an EXPLICIT mother_company.* permission
+ *
+ * Neither check can be satisfied by the frontend. Hiding a menu entry is a
+ * usability measure; these guards are the actual control. A customer-company
+ * administrator holding the ADMIN role carries '*' in their session, and that
+ * wildcard deliberately does NOT satisfy these guards (see middleware/motherCompany.js).
+ * Reaching this page by typing the URL gets an empty shell and a 403; it cannot reveal agency data.
+ */
+
+const express = require('express');
+const { authMiddleware } = require('../middleware/auth');
+const {
+  requireMotherCompany,
+  requireAnyMotherCompanyPermission,
+  MOTHER_COMPANY_PERMISSIONS: P,
+} = require('../middleware/motherCompany');
+const { AgencyService } = require('../services/agency.service');
+// The app already has a response contract: every endpoint replies through
+// successResponse()/errorResponse() and a middleware converts snake_case keys to
+// camelCase. Returning a hand-rolled { data: ... } envelope here would make this
+// router the only endpoint shape in the API, so it uses the shared helpers.
+const { successResponse } = require('../utils/response');
+const { getConn } = require('../utils/db');
+const { ValidationError, AppError, NotFoundError, AuthorizationError } = require('../utils/errors');
+const { resolveCaller } = require('../services/rbac.service');
+const { PasswordService } = require('../auth/password');
+
+const router = express.Router();
+
+// Auth first for the whole router, then per-route Mother Company permission.
+router.use(authMiddleware);
+
+const svc = () => new AgencyService(getConn());
+
+// Get a Supabase service role client for Mother Company operations (bypasses RLS).
+function getMotherCompanyClient() {
+  const { getServiceRoleClient } = require('../config/supabase');
+  return getServiceRoleClient();
+}
+
+// Live authorization revalidation against the LOCAL SQLite DB (the authority for
+// mother-company role/permissions/status). Session claims are never trusted on
+// their own: a demoted, suspended or deactivated operator is rejected here even
+// if their 7-day token still carries the old role/permission.
+function liveHasPermission(db, userId, code) {
+  const get = (sql, params) => (typeof db.get === 'function'
+    ? db.get(sql, params)
+    : db.prepare(sql).get(...(Array.isArray(params) ? params : [params])));
+  return !!get(
+    `SELECT 1 FROM user_roles ur
+     JOIN role_permissions rp ON rp.role_id = ur.role_id
+     JOIN permissions p ON p.id = rp.permission_id
+     WHERE ur.user_id = ? AND p.code = ? LIMIT 1`,
+    [userId, code],
+  );
+}
+
+function requireLiveMotherCompanyAdmin(req) {
+  const caller = resolveCaller(getConn(), { userId: req.user.userId });
+  if (!caller) throw new AuthorizationError('Mother Company access required');
+  if (caller.role === 'platform') return;
+  if (liveHasPermission(getConn(), req.user.userId, P.AGENCIES_ADMINS)) return;
+  throw new AuthorizationError('Mother Company access required');
+}
+
+// ── Dashboard ────────────────────────────────────────────────────────────────
+
+router.get('/dashboard',
+  requireAnyMotherCompanyPermission(),
+  async (req, res, next) => {
+    try {
+      const service = svc();
+      // Supabase is the ONLY authoritative source for Mother Company statistics.
+      // No local fallback — if Supabase fails, the error is propagated to the client.
+      const mcClient = getMotherCompanyClient();
+      const stats = await service.statsFromSupabase(req.user.companyId, mcClient);
+      const licenses = await new AgencyService(getConn()).getLicenseOverview(req.user.companyId);
+      res.json(successResponse({
+        stats,
+        licenses,
+        motherCompany: {
+          companyId: req.user.companyId,
+          permissions: req.user.permissions.filter((x) => x.startsWith('mother_company.')),
+        },
+      }));
+    } catch (err) { next(err); }
+  });
+
+// ── Agencies ─────────────────────────────────────────────────────────────────
+
+router.get('/agencies',
+  requireMotherCompany(P.AGENCIES_VIEW),
+  async (req, res, next) => {
+    try {
+      const service = svc();
+      const commonOpts = {
+        providerCompanyId: req.user.companyId,
+        search: req.query.search,
+        status: req.query.status,
+        isActive: req.query.isActive,
+        limit: req.query.limit,
+        offset: req.query.offset,
+        client: getMotherCompanyClient(),
+      };
+      // Supabase is the ONLY authoritative source for agency accounts.
+      // No local fallback, no merge — if Supabase fails, the error is propagated.
+      const isRoot = (a) => !String(a.agency_code || a.agencyCode || '').startsWith('SUB-');
+      const result = await service.listFromSupabase(commonOpts);
+      const agencies = (result.agencies || []).filter(isRoot);
+      res.json(successResponse({ agencies, total: agencies.length }));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+router.get('/agencies/:id',
+  requireMotherCompany(P.AGENCIES_VIEW),
+  async (req, res, next) => {
+    const service = svc();
+    const mcClient = getMotherCompanyClient();
+    // Supabase is the ONLY authoritative source. No local fallback.
+    const agency = await service.getByIdFromSupabase(req.params.id, mcClient);
+    // Fetch administrators and status history from Supabase using the cloud agency UUID.
+    const [administrators, statusHistory] = await Promise.all([
+      service.listAdministratorsFromSupabase(agency.id, mcClient),
+      service.statusHistoryFromSupabase(agency.id, mcClient),
+    ]);
+    res.json(successResponse({ agency, administrators, statusHistory }));
+  });
+
+router.post('/agencies',
+  requireMotherCompany(P.AGENCIES_CREATE),
+  async (req, res, next) => {
+    try {
+      const service = svc();
+      // Supabase-first: create agency in Supabase, then create local mirror.
+      const agency = await service.createAgencySupabaseFirst({
+        payload: req.body || {},
+        actor: req.user,
+        providerCompanyId: req.user.companyId,
+        req,
+      });
+      res.status(201).json(successResponse({ agency }, 201));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+router.patch('/agencies/:id',
+  requireMotherCompany(P.AGENCIES_EDIT),
+  async (req, res, next) => {
+    try {
+      const service = svc();
+      // Supabase-first: update in Supabase, then update local mirror.
+      const agency = await service.updateAgencySupabaseFirst(req.params.id, {
+        payload: req.body || {},
+        actor: req.user,
+        providerCompanyId: req.user.companyId,
+        req,
+      });
+      res.json(successResponse({ agency }));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+router.post('/agencies/:id/status',
+  requireMotherCompany(P.AGENCIES_STATUS),
+  async (req, res, next) => {
+    try {
+      const { status, reason } = req.body || {};
+      const service = svc();
+      // Supabase-first: update status in Supabase, then update local mirror.
+      const updated = await service.changeStatusSupabaseFirst(req.params.id, {
+        status,
+        reason,
+        actor: req.user,
+        providerCompanyId: req.user.companyId,
+        req,
+      });
+      res.json(successResponse({ agency: updated }));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+// ── Agency administrators ────────────────────────────────────────────────────
+
+router.get('/agencies/:id/administrators',
+  requireMotherCompany(P.AGENCIES_VIEW),
+  async (req, res, next) => {
+    const service = svc();
+    let agency = null;
+    try {
+      agency = await service.getByIdFromSupabase(req.params.id);
+    } catch (supabaseErr) {
+      console.warn('[mother-company] Supabase single-agency lookup failed, falling back to local SQLite:', supabaseErr.message);
+      agency = service.getForCompany(req.params.id, req.user.companyId);
+    }
+    let localAgencyId = req.params.id;
+    if (agency && agency.agency_code) {
+      const localByCode = service.findByCode(agency.agency_code);
+      if (localByCode) {
+        localAgencyId = localByCode.id;
+      }
+    }
+    res.json(successResponse({ administrators: service.listAdministrators(localAgencyId) }));
+  });
+
+router.post('/agencies/:id/administrators',
+  requireMotherCompany(P.AGENCIES_ADMINS),
+  async (req, res, next) => {
+    try {
+      // Revalidate the caller against the authoritative DB on every request;
+      // never authorize on the (up to 7-day) session claims alone.
+      requireLiveMotherCompanyAdmin(req);
+      // NOTE: app.js rewrites req.body to snake_case before any route runs
+      // (see the camelToSnake middleware), so routes destructure snake_case keys.
+      // Destructuring `fullName` here silently received undefined.
+      const {
+        email,
+        full_name: fullName,
+        password,
+        username,
+      } = req.body || {};
+      // Length policy is enforced here, BEFORE hashing: once hashed, the
+      // plaintext is gone and the service can no longer judge its strength.
+      if (!password || String(password).length < 10) {
+        throw new ValidationError('Administrator password must be at least 10 characters.');
+      }
+      const service = svc();
+      let agency = null;
+      try {
+        agency = await service.getByIdFromSupabase(req.params.id);
+      } catch (supabaseErr) {
+        console.warn('[mother-company] Supabase single-agency lookup failed, falling back to local SQLite:', supabaseErr.message);
+        agency = service.getForCompany(req.params.id, req.user.companyId);
+      }
+      // Supabase IDs are NOT valid local SQLite PKs. Resolve the local agency
+      // by code so the SQLite transaction inserts a valid `agency_id`.
+      let localAgencyId = req.params.id;
+      if (agency && agency.agency_code) {
+        const localByCode = service.findByCode(agency.agency_code);
+        if (localByCode) {
+          localAgencyId = localByCode.id;
+          agency = localByCode;
+        }
+      }
+      const normalizedEmail = String(email || '').trim().toLowerCase();
+      const existingLocal = service.db.get('SELECT id, status FROM users WHERE lower(trim(email)) = ?', [normalizedEmail]);
+      const existingLink = existingLocal && service.db.get(
+        'SELECT id, agency_id, status FROM agency_administrators WHERE user_id = ?', [existingLocal.id],
+      );
+      const { isConfigured, getSupabaseClient } = require('../config/supabase');
+      const { ensureAgencyAuthUser, findAuthUserByEmail } = require('../services/agency-admin-auth');
+      // Phase 73: when a trusted provisioning endpoint is configured, delegate the
+      // privileged Auth admin call to it (service role stays server-side). When it
+      // is NOT configured, keep the existing anon-only behaviour (which surfaces a
+      // clear error) — never a local-only administrator substitute.
+      const provision = require('../services/agency-admin-provision');
+      const useProvisioning = provision.isProvisioningConfigured();
+      const sb = (!useProvisioning && isConfigured()) ? getSupabaseClient() : null;
+      const authMatch = sb ? await findAuthUserByEmail(sb, normalizedEmail) : null;
+      if (existingLink && existingLink.agency_id !== localAgencyId) {
+        throw new AppError('This account is already linked to another agency.', 'CONFLICT', 409);
+      }
+      if (existingLink && String(existingLink.status).toUpperCase() === 'ACTIVE'
+        && String(existingLocal.status).toUpperCase() === 'ACTIVE') {
+        throw new AppError('This user is already an active administrator for this agency.', 'CONFLICT', 409);
+      }
+
+      let identity = null;
+      if (useProvisioning) {
+        identity = await provision.provisionAgencyAuthUser({
+          email: normalizedEmail,
+          password,
+          agencyId: (agency && agency.id) || localAgencyId,
+          callerJwt: req.headers.authorization,
+        });
+      } else if (sb) {
+        identity = await ensureAgencyAuthUser(sb, {
+          email: normalizedEmail,
+          username,
+          password,
+          agencyId: (agency && agency.id) || localAgencyId,
+          existingUser: authMatch,
+        });
+      }
+
+      let administrator;
+      try {
+        administrator = await service.assignAdministrator(localAgencyId, {
+          email: normalizedEmail,
+          fullName,
+          username,
+          password,
+          actor: req.user,
+          providerCompanyId: req.user.companyId,
+          req,
+          agency,
+          supabaseUserId: identity && identity.user.id,
+        });
+      } catch (assignError) {
+        if (identity && identity.created) {
+          if (useProvisioning) {
+            // Trusted rollback: remove the freshly created Auth identity so a
+            // failed local write never leaves an orphaned Supabase user.
+            await provision.rollbackProvisionedUser({ userId: identity.user.id, callerJwt: req.headers.authorization });
+          } else if (sb) {
+            const { error: cleanupError } = await sb.auth.admin.deleteUser(identity.user.id);
+            if (cleanupError && cleanupError.code !== 'user_not_found') {
+              console.error('[mother-company] failed to roll back new Auth identity after local assign failure', {
+                authUserId: identity.user.id,
+                code: cleanupError.code || 'unknown',
+              });
+            }
+          }
+        }
+        throw assignError;
+      }
+
+      if (identity && sb) {
+        const { error: profileError } = await sb.from('profiles').upsert({
+          user_id: identity.user.id,
+          username: String(username || normalizedEmail).trim().toLowerCase(),
+          role: 'agency',
+          agency_id: (agency && agency.id) || localAgencyId,
+          parent_user_id: null,
+          must_change_password: true,
+          is_active: true,
+        }, { onConflict: 'user_id' });
+        if (profileError) {
+          console.error('[mother-company] linked Auth identity has pending profile sync', {
+            authUserId: identity.user.id,
+            code: profileError.code || 'unknown',
+          });
+        }
+
+        // Also write the agency_administrators link to Supabase (authoritative)
+        const adminLinkId = identity.user.id; // Use the Auth user ID as the admin link ID
+        const adminLinkPayload = {
+          id: adminLinkId,
+          agency_id: (agency && agency.id) || localAgencyId,
+          user_id: identity.user.id,
+          full_name: fullName,
+          email: normalizedEmail,
+          username: username ? String(username).trim() : null,
+          role_code: 'AGENCY_ADMIN',
+          status: 'ACTIVE',
+          assigned_by: req.user.userId,
+          assigned_at: new Date().toISOString(),
+        };
+        const { error: adminLinkError } = await sb
+          .from('agency_administrators')
+          .upsert([adminLinkPayload], { onConflict: 'id' });
+        if (adminLinkError) {
+          console.error('[mother-company] Supabase agency_administrators upsert failed:', adminLinkError.message);
+          throw new AppError('Failed to create administrator link in Supabase.', 'SUPABASE_ADMIN_LINK_FAILED', 502);
+        }
+      }
+
+      try {
+        const agencyAfter = service.getForCompany(localAgencyId, req.user.companyId);
+        console.log('[SYNC] agencyAfter id:', agencyAfter && agencyAfter.id);
+        service._syncAgencyToCloud(service.db, agencyAfter, req.user);
+      } catch (e) {
+        console.error('[SYNC] admin sync threw:', e instanceof Error ? e.message : String(e));
+      }
+      res.status(201).json(successResponse({ administrator }, 201));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+router.post('/agencies/:id/administrators/:adminId/reset-password',
+  requireMotherCompany(P.AGENCIES_ADMINS),
+  async (req, res, next) => {
+    try {
+      const password = String((req.body || {}).password || '');
+      if (password.length < 10) {
+        throw new ValidationError('Password reset failed.', { password: 'Password must be at least 10 characters.' });
+      }
+
+      const service = svc();
+      let agency = null;
+      try {
+        agency = await service.getByIdFromSupabase(req.params.id);
+      } catch (cloudError) {
+        // Local-only agencies are still supported; ownership is enforced below.
+        agency = null;
+      }
+      let localAgencyId = req.params.id;
+      if (agency && agency.agency_code) {
+        const localAgency = service.findByCode(agency.agency_code);
+        if (localAgency) localAgencyId = localAgency.id;
+      }
+      service.getForCompany(localAgencyId, req.user.companyId);
+
+      const admin = service.db.get(
+        `SELECT aa.id AS admin_id, aa.user_id, aa.status AS admin_status,
+                u.status AS user_status, u.supabase_user_id
+         FROM agency_administrators aa
+         JOIN users u ON u.id = aa.user_id
+         WHERE aa.id = ? AND aa.agency_id = ?`,
+        [req.params.adminId, localAgencyId],
+      );
+      if (!admin || admin.admin_status !== 'ACTIVE' || admin.user_status !== 'ACTIVE') {
+        throw new NotFoundError('Active agency administrator', req.params.adminId);
+      }
+
+      const passwordHash = await PasswordService.hash(password);
+      if (admin.supabase_user_id) {
+        const { isConfigured, getSupabaseClient } = require('../config/supabase');
+        if (!isConfigured()) {
+          throw new AppError('Supabase is unavailable for resetting this Auth password.', 'SUPABASE_UNAVAILABLE', 503);
+        }
+        const { error } = await getSupabaseClient().auth.admin.updateUserById(
+          admin.supabase_user_id,
+          { password },
+        );
+        if (error) {
+          throw new AppError('Supabase rejected the administrator password reset.', 'SUPABASE_AUTH_UPDATE_FAILED', 502);
+        }
+        const { error: profileError } = await getSupabaseClient().from('profiles')
+          .update({ must_change_password: true }).eq('user_id', admin.supabase_user_id);
+        if (profileError) {
+          console.warn('[mother-company] password reset succeeded but profile flag sync failed:', profileError.code || 'unknown');
+        }
+      }
+
+      service.db.transaction(() => {
+        service.db.run(
+          'UPDATE users SET password_hash = ?, must_change_password = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+          [passwordHash, admin.user_id],
+        );
+        service.audit({
+          actorId: req.user.userId,
+          companyId: req.user.companyId,
+          action: 'MOTHER_COMPANY_ADMIN_PASSWORD_RESET',
+          entityType: 'AGENCY_ADMIN',
+          entityId: admin.user_id,
+          oldValues: { agency_id: localAgencyId },
+          newValues: { must_change_password: true },
+          req,
+        });
+      })();
+
+      res.json(successResponse({ administratorId: admin.admin_id, updated: true }));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+router.delete('/agencies/:id/administrators/:adminId',
+  requireMotherCompany(P.AGENCIES_ADMINS),
+  async (req, res, next) => {
+    try {
+      // Supabase-first: revoke in Supabase agency_administrators, then local mirror
+      const service = svc();
+      // Resolve cloud agency ID
+      let cloudAgencyId = req.params.id;
+      const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      if (!uuidRe.test(req.params.id)) {
+        const { isConfigured, getSupabaseClient } = require('../config/supabase');
+        if (isConfigured()) {
+          const client = getSupabaseClient();
+          const { data, error } = await client
+            .from('agencies')
+            .select('id')
+            .eq('agency_code', req.params.id)
+            .limit(1);
+          if (error) throw new Error(error.message || 'Supabase lookup failed');
+          if (data && data[0]) cloudAgencyId = data[0].id;
+        }
+      }
+
+      // Resolve local adminId to Supabase user_id if needed
+      let supabaseUserId = req.params.adminId;
+      if (!uuidRe.test(req.params.adminId)) {
+        // Look up the local admin to get supabase_user_id
+        const localAdmin = service.db.get(
+          `SELECT supabase_user_id FROM users WHERE id = ?`,
+          [req.params.adminId]
+        );
+        if (localAdmin && localAdmin.supabase_user_id) {
+          supabaseUserId = localAdmin.supabase_user_id;
+        }
+      }
+
+      // 1. Revoke in Supabase (authoritative) - set status to REVOKED
+      const { isConfigured, getSupabaseClient } = require('../config/supabase');
+      if (!isConfigured()) {
+        throw new Error('Supabase not configured');
+      }
+      const client = getSupabaseClient();
+
+      const { error: revokeError } = await client
+        .from('agency_administrators')
+        .update({
+          status: 'REVOKED',
+          revoked_at: new Date().toISOString(),
+          revoked_by: req.user.userId,
+        })
+        .eq('agency_id', cloudAgencyId)
+        .eq('user_id', supabaseUserId);
+      if (revokeError) {
+        console.warn('[mother-company] Supabase admin revoke failed:', revokeError.message);
+        throw new AppError('Failed to revoke administrator in Supabase.', 'SUPABASE_ADMIN_REVOKE_FAILED', 502);
+      }
+
+      // 2. Also revoke in local mirror
+      // Resolve local agency ID by agency_code
+      const supabaseAgency = await service.getByIdFromSupabase(cloudAgencyId);
+      let localAgencyId = req.params.id;
+      if (supabaseAgency && supabaseAgency.agency_code) {
+        const localByCode = service.findByCode(supabaseAgency.agency_code);
+        if (localByCode) localAgencyId = localByCode.id;
+      }
+      const administrator = service.revokeAdministrator(localAgencyId, {
+        adminId: req.params.adminId,
+        actor: req.user,
+        providerCompanyId: req.user.companyId,
+        req,
+      });
+      res.json(successResponse({ administrator }));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+// ── Agency removal (hard delete) ───────────────────────────────────────────
+// FIX (UI parity task): the Mother Company page now offers the same full
+// Actions menu as the Agency Control page. removeSubAgency() is the audited
+// hard-delete path: transactional child-table cleanup (customers, parent
+// links, admins, status history, cloud_sync rows) followed by cloud deletes
+// with the local→cloud id mapping. Scope note: this route is guarded by
+// requireMotherCompany(AGENCIES_EDIT), so only a Mother Company operator can
+// reach it — the service's internal callerAgency scope check does not apply
+// because the operator is not an agency_administrator; the permission guard
+// is the admission control here.
+router.delete('/agencies/:id',
+  requireMotherCompany(P.AGENCIES_EDIT),
+  async (req, res, next) => {
+    try {
+      // Supabase-first: delete from Supabase, then local mirror
+      const service = svc();
+      // Resolve cloud agency ID
+      let cloudAgencyId = req.params.id;
+      const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      if (!uuidRe.test(req.params.id)) {
+        const { isConfigured, getSupabaseClient } = require('../config/supabase');
+        if (isConfigured()) {
+          const client = getSupabaseClient();
+          const { data, error } = await client
+            .from('agencies')
+            .select('id')
+            .eq('agency_code', req.params.id)
+            .limit(1);
+          if (error) throw new Error(error.message || 'Supabase lookup failed');
+          if (data && data[0]) cloudAgencyId = data[0].id;
+        }
+      }
+
+      // 1. Delete from Supabase (authoritative) - cascade will handle children
+      const { isConfigured, getSupabaseClient } = require('../config/supabase');
+      if (!isConfigured()) {
+        throw new Error('Supabase not configured');
+      }
+      const client = getSupabaseClient();
+
+      const { error: deleteError } = await client
+        .from('agencies')
+        .delete()
+        .eq('id', cloudAgencyId);
+      if (deleteError) {
+        console.warn('[mother-company] Supabase agency delete failed:', deleteError.message);
+        throw new AppError('Failed to delete agency in Supabase.', 'SUPABASE_AGENCY_DELETE_FAILED', 502);
+      }
+
+      // 2. Also delete from local mirror
+      // Resolve local agency ID by agency_code
+      const supabaseAgency = await service.getByIdFromSupabase(cloudAgencyId);
+      let localId = req.params.id;
+      if (supabaseAgency && supabaseAgency.agency_code) {
+        const localByCode = service.findByCode(supabaseAgency.agency_code);
+        if (localByCode) localId = localByCode.id;
+      }
+      const { AgencyControlService } = require('../services/agencyControl.service');
+      await new AgencyControlService(getConn()).removeSubAgency(req.user.userId, localId);
+      res.json(successResponse({ deleted: true }));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+// ── Audit history ────────────────────────────────────────────────────────────
+
+router.get('/audit',
+  requireMotherCompany(P.AUDIT_VIEW),
+  (req, res) => {
+    res.json(successResponse({ entries: svc().auditHistory(req.user.companyId, { limit: req.query.limit }) }));
+  });
+
+module.exports = router;
