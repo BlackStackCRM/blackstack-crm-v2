@@ -60,7 +60,7 @@
     "appId": "com.blackstack.crm",
     "productName": "BlackStack CRM",
     "directories": {
-      "output": "dist-1.2.13"
+      "output": "dist-1.2.14-rc.1"
     },
     "files": [
       "electron/**",
