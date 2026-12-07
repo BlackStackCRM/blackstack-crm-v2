@@ -151,12 +151,12 @@ const { authMiddleware } = require('./middleware/auth');
 const { checkSubscriptionStatus, isSubscriptionBypassPath } = require('./middleware/subscription');
 app.use('/api', (req, res, next) => {
   if (isSubscriptionBypassPath(req.path)) return next();
-  // authMiddleware is invoked with a 4th callback to handle auth errors before
-  // subscription gating. Internally authMiddleware treats the 4th arg as `next`
-  // and calls it on success. On auth failure it throws (doesn't call next), so
-  // Express's error handler picks it up; the callback is only invoked when
-  // authMiddleware completes synchronously (on success path).
-  authMiddleware(req, res, (authError) => {
+  // authMiddleware is ASYNC. Express 4 does NOT catch rejected promises from
+  // middleware — an auth failure (expired session, Supabase unreachable) used
+  // to hang the request FOREVER (spinner forever), which presented to users as
+  // the app "being slow". We now forward any rejection to the Express error
+  // handler so failures return the standard 401/500 errorResponse immediately.
+  Promise.resolve(authMiddleware(req, res, (authError) => {
     if (authError) {
       // authError is always an AppError (401/403). Pass to Express error
       // handler so the standard errorResponse is returned. Do NOT call the
@@ -164,7 +164,7 @@ app.use('/api', (req, res, next) => {
       return next(authError);
     }
     return checkSubscriptionStatus(req, res, next);
-  });
+  })).catch((err) => next(err));
 });
 
 app.use('/api/auth', authRoutes);

@@ -33,7 +33,11 @@ const { PasswordService } = require('../auth/password');
 const router = express.Router();
 
 // Auth first for the whole router, then per-route Mother Company permission.
-router.use(authMiddleware);
+// Express 4 does not catch rejected promises from async middleware — wrap so
+// an auth failure returns 401 instead of hanging the request.
+router.use((req, res, next) => {
+  Promise.resolve(authMiddleware(req, res, next)).catch(next);
+});
 
 const svc = () => new AgencyService(getConn());
 
@@ -547,39 +551,73 @@ router.delete('/agencies/:id',
   requireMotherCompany(P.AGENCIES_EDIT),
   async (req, res, next) => {
     try {
-      // Supabase-first: delete from Supabase, then local mirror
+      // Supabase-first: delete from Supabase, then local mirror.
+      // PHASE 4.4 FIX: use the SAME resolved client as every other MC endpoint.
+      // Previously this route used getSupabaseClient() (ANON). Under RLS there
+      // is no DELETE policy for anon/authenticated, so the delete silently
+      // affected 0 rows and the follow-up lookup returned
+      // NotFoundError "Agency with ID ... not found" while the agency still
+      // existed in Supabase. We now resolve the cloud ID first via the
+      // user-scoped client (read is RLS-authorised for the MC admin via
+      // migration 108's visible_agency_ids MC seed), then attempt the delete
+      // and FAIL LOUDLY when RLS denied it (0 rows) instead of pretending.
       const service = svc();
-      // Resolve cloud agency ID
+      const { getResolvedSupabaseClient, AgencyService: AS } = require('../services/agency.service');
+      const mcClient = await getResolvedSupabaseClient(service || new AS(getConn()));
+
+      // Resolve cloud agency ID (accepts cloud UUID or agency_code).
       let cloudAgencyId = req.params.id;
       const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       if (!uuidRe.test(req.params.id)) {
-        const { isConfigured, getSupabaseClient } = require('../config/supabase');
-        if (isConfigured()) {
-          const client = getSupabaseClient();
-          const { data, error } = await client
-            .from('agencies')
-            .select('id')
-            .eq('agency_code', req.params.id)
-            .limit(1);
-          if (error) throw new Error(error.message || 'Supabase lookup failed');
-          if (data && data[0]) cloudAgencyId = data[0].id;
+        const { data, error } = await mcClient
+          .from('agencies')
+          .select('id')
+          .eq('agency_code', req.params.id)
+          .limit(1);
+        if (error) throw new Error(error.message || 'Supabase lookup failed');
+        if (!data || !data[0]) {
+          throw new NotFoundError('Agency', req.params.id);
         }
+        cloudAgencyId = data[0].id;
       }
 
-      // 1. Delete from Supabase (authoritative) - cascade will handle children
-      const { isConfigured, getSupabaseClient } = require('../config/supabase');
-      if (!isConfigured()) {
-        throw new Error('Supabase not configured');
+      // Verify the agency EXISTS and is inside the MC provider scope before
+      // attempting deletion (fail-closed; never delete on a failed lookup).
+      const existing = await mcClient
+        .from('agencies')
+        .select('id, agency_code, provider_company_id')
+        .eq('id', cloudAgencyId)
+        .limit(1);
+      if (existing.error) {
+        throw new AppError(existing.error.message || 'Supabase agency lookup failed.', 'SUPABASE_AGENCY_LOOKUP_FAILED', 502);
       }
-      const client = getSupabaseClient();
+      if (!existing.data || existing.data.length === 0) {
+        throw new NotFoundError('Agency', cloudAgencyId);
+      }
 
-      const { error: deleteError } = await client
+      const { error: deleteError } = await mcClient
         .from('agencies')
         .delete()
         .eq('id', cloudAgencyId);
       if (deleteError) {
         console.warn('[mother-company] Supabase agency delete failed:', deleteError.message);
         throw new AppError('Failed to delete agency in Supabase.', 'SUPABASE_AGENCY_DELETE_FAILED', 502);
+      }
+
+      // RLS deny is SILENT in PostgREST (0 rows affected, no error). Verify the
+      // row is really gone; otherwise report an authorization failure instead of
+      // a false success.
+      const check = await mcClient
+        .from('agencies')
+        .select('id')
+        .eq('id', cloudAgencyId)
+        .limit(1);
+      if (check.data && check.data.length > 0) {
+        throw new AuthorizationError(
+          'Agency deletion was not permitted by Supabase Row Level Security. ' +
+          'The agency still exists; no data was deleted. ' +
+          'A DELETE policy for the Mother Company administrator must be deployed (see migration 113 proposal).'
+        );
       }
 
       // 2. Also delete from local mirror

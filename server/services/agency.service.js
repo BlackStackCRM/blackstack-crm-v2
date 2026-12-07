@@ -1499,9 +1499,18 @@ class AgencyService {
   }
 }
 
+// Resolved Supabase client for MC routes: prefers the explicitly provided
+// client (service-role on trusted hosts), else the user-scoped RLS client.
+// Exported so route handlers share one resolution path with the service.
+async function getResolvedSupabaseClient(serviceLike) {
+  const svc = serviceLike || new AgencyService(null);
+  return svc._userScopedClient();
+}
+
 module.exports = {
   AgencyService,
   AGENCY_STATUS,
   ALLOWED_TRANSITIONS,
   AGENCY_CODE_RE,
+  getResolvedSupabaseClient,
 };

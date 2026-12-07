@@ -216,15 +216,22 @@ window.PageModules.motherCompany = {
   // ── data ───────────────────────────────────────────────────────────────────
 
   async loadDashboard() {
-    try {
-      const d = await window.API.get('/mother-company/dashboard');
-      this.renderStats(d.stats);
-      this.renderLicenses(d.licenses);
-    } catch (e) {
-      this.showError(this.describe(e));
-    }
-    await this.loadAgencies();
-    await this.loadAudit();
+    // PHASE 4.4 (Issue B): dashboard, agencies and audit are independent —
+    // fetch them in PARALLEL instead of sequentially (each was awaited in
+    // turn, tripling the perceived page-load latency on slow links).
+    await Promise.allSettled([
+      (async () => {
+        try {
+          const d = await window.API.get('/mother-company/dashboard');
+          this.renderStats(d.stats);
+          this.renderLicenses(d.licenses);
+        } catch (e) {
+          this.showError(this.describe(e));
+        }
+      })(),
+      this.loadAgencies(),
+      this.loadAudit(),
+    ]);
   },
 
   async loadAgencies() {
