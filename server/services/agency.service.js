@@ -316,13 +316,15 @@ class AgencyService {
     const cloudProviderCompanyId = providerCompanyId;
 
     // Build the count query — must apply the same base filter as the data query.
-    let countQ = client
+    // NOTE: build from supabaseClient (never the raw `client` argument — it may
+    // be null on desktop builds, which threw TypeError → HTTP 500 listing error).
+    let countQ = supabaseClient
       .from('agencies')
       .select('id', { count: 'exact', head: true })
       .eq('provider_company_id', cloudProviderCompanyId);
 
     // Build the data query.
-    let q = client
+    let q = supabaseClient
       .from('agencies')
       .select('id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at')
       .eq('provider_company_id', cloudProviderCompanyId)
