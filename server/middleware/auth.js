@@ -204,12 +204,18 @@ async function authMiddleware(req, res, next) {
     throw new AuthenticationError('Invalid or expired token');
   }
 
-  await assertUserStillValid(session);
+  // assertUserStillValid (account status check) and
+  // refreshSessionAuthorization (permission rebuild) are independent Supabase
+  // calls — run them in parallel instead of sequentially.
+  const [validitySettled] = await Promise.allSettled([
+    assertUserStillValid(session),
+    refreshSessionAuthorization(session),
+  ]);
+  if (validitySettled.status === 'rejected') throw validitySettled.reason;
   if (session.sessionId) {
     const tracked = getConn().get('SELECT revoked_at FROM auth_sessions WHERE session_id=?', [session.sessionId]);
     if (tracked && tracked.revoked_at) throw new AuthenticationError('Session has been revoked');
   }
-  await refreshSessionAuthorization(session);
 
   // PHASE 1P-J: Enhance session with cloud-based caller resolution for
   // authorization decisions that need agency/company visibility.

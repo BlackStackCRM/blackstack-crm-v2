@@ -474,6 +474,168 @@ describe('P4.8 offline — migration file contents', () => {
   });
 });
 
+describe('P4.8 offline — agencies archive / unarchive RLS (114)', () => {
+  const liveOwn = { id: 'uuid-a', agency_code: 'AGY-A', provider_company_id: PROVIDER_MC, archived_at: null };
+  const archivedOwn = { id: 'uuid-a', agency_code: 'AGY-A', provider_company_id: PROVIDER_MC, archived_at: '2026-12-07T10:00:00Z', archived_by: '21e8db5d-ba09-4a63-a108-56199a51ba69' };
+  const liveOther = { id: 'uuid-c', agency_code: 'AGY-C', provider_company_id: PROVIDER_OTHER, archived_at: null };
+
+  // Archive UPDATE policy: column-restricted, provider-scoped, MC-admin-only.
+  const AGENCIES_ARCHIVE = {
+    name: 'agencies_mc_admin_archive', cmd: 'UPDATE', permissive: true,
+    using: (row, ctx) => row.provider_company_id === ctx.caller.provider,
+    withCheck: (row, ctx) => row.provider_company_id === ctx.caller.provider,
+  };
+
+  function archiveTable() {
+    return makeTable({ policies: [AGENCIES_ARCHIVE] });
+  }
+
+  function canArchive(table, caller, oldRow, newRow) {
+    const effectiveCaller = caller.role === 'anon' ? ANON_CALLER : caller;
+    return canUpdate(table, MC, { ...oldRow, caller: effectiveCaller, agencies: AGENCIES }, { ...newRow, caller: effectiveCaller, agencies: AGENCIES });
+  }
+
+  it('archive UPDATE: own-provider MC admin may set archived_at/archived_by on live agency', () => {
+    const t = archiveTable();
+    const ok = canArchive(t, MC_ADMIN, liveOwn, { ...liveOwn, archived_at: '2026-12-08T00:00:00Z', archived_by: '21e8db5d-ba09-4a63-a108-56199a51ba69' });
+    expect(ok).toBe(true);
+  });
+
+  it('archive UPDATE: own-provider MC admin may clear archived markers (unarchive)', () => {
+    const t = archiveTable();
+    const ok = canArchive(t, MC_ADMIN, archivedOwn, { ...archivedOwn, archived_at: null, archived_by: null });
+    expect(ok).toBe(true);
+  });
+
+  it('archive UPDATE: other-provider MC admin is denied on own-provider agency', () => {
+    const t = archiveTable();
+    const ok = canArchive(t, OTHER_MC_ADMIN, liveOwn, { ...liveOwn, archived_at: '2026-12-08T00:00:00Z', archived_by: 'other-admin' });
+    expect(ok).toBe(false);
+  });
+
+  it('archive UPDATE: agency admin is denied (not an MC admin)', () => {
+    const t = archiveTable();
+    const ok = canArchive(t, AGENCY_ADMIN, liveOwn, { ...liveOwn, archived_at: '2026-12-08T00:00:00Z', archived_by: 'agency-admin' });
+    expect(ok).toBe(false);
+  });
+
+  it('archive UPDATE: anon is denied', () => {
+    const t = archiveTable();
+    const ok = canArchive(t, ANON_CALLER, liveOwn, { ...liveOwn, archived_at: '2026-12-08T00:00:00Z', archived_by: 'anon' });
+    expect(ok).toBe(false);
+  });
+
+  it('archive UPDATE: other-provider live agency is denied', () => {
+    const t = archiveTable();
+    const ok = canArchive(t, MC_ADMIN, liveOther, { ...liveOther, archived_at: '2026-12-08T00:00:00Z', archived_by: '21e8db5d-ba09-4a63-a108-56199a51ba69' });
+    expect(ok).toBe(false);
+  });
+
+  describe('P4.8 offline — Migration 114 archive column static checks', () => {
+    it('114 adds archived_at column to agencies', () => {
+      expect(MIG114).toMatch(/ADD COLUMN IF NOT EXISTS archived_at/);
+    });
+
+    it('114 adds archived_by column to agencies', () => {
+      expect(MIG114).toMatch(/ADD COLUMN IF NOT EXISTS archived_by/);
+    });
+
+    it('114 creates mc_visible_agency_ids excluding archived', () => {
+      expect(MIG114).toMatch(/mc_visible_agency_ids/);
+      expect(MIG114).toMatch(/archived_at IS NULL/);
+    });
+
+    it('114 creates agencies_mc_admin_archive UPDATE policy', () => {
+      expect(MIG114).toMatch(/agencies_mc_admin_archive/);
+      expect(MIG114).toMatch(/FOR UPDATE/);
+      expect(MIG114).toMatch(/current_mc_provider_company_id\(\)/);
+    });
+
+    it('114 column-restricts UPDATE to archived_at/archived_by only', () => {
+      expect(MIG114).toMatch(/GRANT UPDATE \(archived_at, archived_by\)/);
+    });
+
+    it('114 does NOT add any DELETE policy on agencies', () => {
+      // FOR DELETE appears for history tables (agency_status_history_no_delete,
+      // agency_audit_entries_no_delete) but must NOT appear for agencies.
+      const agenciesSection = MIG114.split('-- ── 4. History table RLS')[0];
+      expect(agenciesSection).not.toMatch(/FOR DELETE/);
+      expect(agenciesSection).not.toMatch(/agencies_mc_admin_delete/);
+    });
+
+    it('115 remains deferred (no permanent deletion in 114)', () => {
+      expect(MIG115).toMatch(/MIGRATION 115/);
+      expect(MIG114).not.toMatch(/provider_agency_deletions/);
+    });
+  });
+
+  describe('P4.8 offline — server route archive semantics', () => {
+    it('archive route uses PATCH method', () => {
+      const routeSrc = read('server/routes/motherCompany.js');
+      expect(routeSrc).toMatch(/agencies\/:\w+\/archive'/);
+    });
+
+    it('unarchive route uses PATCH method', () => {
+      const routeSrc = read('server/routes/motherCompany.js');
+      expect(routeSrc).toMatch(/agencies\/:\w+\/unarchive'/);
+    });
+
+    it('bulk archive route uses PATCH method', () => {
+      const routeSrc = read('server/routes/motherCompany.js');
+      expect(routeSrc).toMatch(/agencies\/archive'/);
+      expect(routeSrc).toMatch(/{ ids }/);
+    });
+
+    it('no permanent .delete() calls on agencies in Remove workflow', () => {
+      const routeSrc = read('server/routes/motherCompany.js');
+      expect(routeSrc).not.toMatch(/\.from\('agencies'\)[\s\S]{0,80}\.delete\(/);
+      expect(routeSrc).not.toMatch(/removeSubAgency/);
+    });
+
+    it('archive enforces provider_company_id match server-side', () => {
+      const routeSrc = read('server/routes/motherCompany.js');
+      expect(routeSrc).toMatch(/provider_company_id !== callerCompanyId/);
+      expect(routeSrc).toMatch(/AuthorizationError/);
+    });
+
+    it('archive uses server-derived archived_by', () => {
+      const routeSrc = read('server/routes/motherCompany.js');
+      expect(routeSrc).toMatch(/archived_by: archivedBy/);
+      expect(routeSrc).toMatch(/supabaseUserId/);
+    });
+
+    it('archive sets archived_at and archived_by atomically', () => {
+      const routeSrc = read('server/routes/motherCompany.js');
+      expect(routeSrc).toMatch(/archived_at: now/);
+      expect(routeSrc).toMatch(/archived_by: archivedBy/);
+    });
+
+    it('unarchive clears both markers', () => {
+      const routeSrc = read('server/routes/motherCompany.js');
+      expect(routeSrc).toMatch(/archived_at: null/);
+      expect(routeSrc).toMatch(/archived_by: null/);
+    });
+
+    it('list excludes archived agencies by default', () => {
+      const svcSrc = read('server/services/agency.service.js');
+      expect(svcSrc).toMatch(/includeArchived/);
+    });
+
+    it('listFromSupabase rebuilds q without archived_at filter on column-not-found', () => {
+      const svcSrc = read('server/services/agency.service.js');
+      // countQ is rebuilt without archived_at filter
+      expect(svcSrc).toMatch(/Rebuild the data query without the archived filter as well/);
+      // q is rebuilt with the full column select (not just count)
+      expect(svcSrc).toMatch(/select\('id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at'/);
+      // Both retries recognize PostgreSQL undefined-column and PostgREST
+      // schema-cache missing-column variants for archived_at.
+      expect(svcSrc).toMatch(/function isMissingArchivedAtColumn\(error\)/);
+      expect(svcSrc).toMatch(/error\.code \|\| ''\) === '42703'/);
+      expect(svcSrc).toMatch(/schema cache/);
+    });
+  });
+});
+
 describe('P4.8 offline — Part D detection SQL is read-only', () => {
   // Strip full-line and inline SQL comments; only executable text remains.
   const executable = DETECT.split('\n')

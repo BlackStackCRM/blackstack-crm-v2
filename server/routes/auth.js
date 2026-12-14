@@ -8,6 +8,10 @@ const { loginValidation, changePasswordValidation } = require('../validators/aut
 const router = express.Router();
 const controller = new AuthController();
 
+const requireAuth = (req, res, next) => {
+  Promise.resolve(authMiddleware(req, res, next)).catch(next);
+};
+
 const handleValidation = (req, res, next) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
@@ -17,12 +21,12 @@ const handleValidation = (req, res, next) => {
 };
 
 router.post('/login', loginValidation, handleValidation, controller.login.bind(controller));
-router.post('/logout', authMiddleware, controller.logout.bind(controller));
-router.get('/profile', authMiddleware, controller.getProfile.bind(controller));
+router.post('/logout', requireAuth, controller.logout.bind(controller));
+router.get('/profile', requireAuth, controller.getProfile.bind(controller));
 // Compatibility alias for clients that refer to the current identity as /me.
-router.get('/me', authMiddleware, controller.getProfile.bind(controller));
-router.put('/profile', authMiddleware, controller.updateProfile.bind(controller));
-router.put('/profile/password', authMiddleware, changePasswordValidation, handleValidation, controller.changePassword.bind(controller));
+router.get('/me', requireAuth, controller.getProfile.bind(controller));
+router.put('/profile', requireAuth, controller.updateProfile.bind(controller));
+router.put('/profile/password', requireAuth, changePasswordValidation, handleValidation, controller.changePassword.bind(controller));
 
 // SETUP/REGISTRATION ENDPOINTS RETIRED (customer-facing).
 //

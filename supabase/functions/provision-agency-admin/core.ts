@@ -95,6 +95,9 @@ export async function handleProvision({ admin, caller, body }: any) {
     if (rc.role !== 'platform') return fail('FORBIDDEN');
     const uid = String(b.userId || '').trim();
     if (!uid) return fail('VALIDATION_ERROR');
+    try { await admin.from('agency_administrators').delete().eq('id', uid); } catch { }
+    try { await admin.from('agency_administrators').delete().eq('user_id', uid); } catch { }
+    try { await admin.from('profiles').delete().eq('user_id', uid); } catch { }
     const { error } = await admin.auth.admin.deleteUser(uid);
     if (error && error.code !== 'user_not_found') return fail('SUPABASE_AUTH_ROLLBACK_FAILED');
     return { status: 200, body: { ok: true } };
@@ -112,7 +115,7 @@ export async function handleProvision({ admin, caller, body }: any) {
   if (password.length < 10) return fail('WEAK_PASSWORD');
 
   const { data: agency, error: agencyErr } = await admin
-    .from('agencies').select('id, agency_code').eq('id', agencyId).maybeSingle();
+    .from('agencies').select('id, agency_code, company_id').eq('id', agencyId).maybeSingle();
   if (agencyErr) return { status: 502, body: { error: { code: 'AGENCY_LOOKUP_FAILED', message: 'Could not verify the agency.' } } };
   if (!agency) return fail('NOT_FOUND');
 
@@ -141,6 +144,36 @@ export async function handleProvision({ admin, caller, body }: any) {
     created = true;
   }
   if (!user || !user.id) return fail('SUPABASE_AUTH_INVALID_RESPONSE');
+
+  const username = String(b.username || '').trim().toLowerCase() || email;
+  const fullName = String(b.full_name || b.fullName || '').trim() || null;
+  let failureCode: string | null = null;
+  try {
+    const { error: profErr } = await admin.from('profiles').upsert({
+      user_id: user.id, username, role: 'agency', agency_id: agencyId,
+      parent_user_id: null, must_change_password: true, is_active: true,
+    }, { onConflict: 'user_id' });
+    if (profErr) {
+      failureCode = 'PROFILE_WRITE_FAILED';
+    } else {
+      const { error: linkErr } = await admin.from('agency_administrators').upsert({
+        id: user.id, agency_id: agencyId, company_id: agency.company_id || null,
+        user_id: String(user.id), full_name: fullName, email, username,
+        role_code: 'AGENCY_ADMIN', status: 'ACTIVE',
+        assigned_by: rc.sub, assigned_at: new Date().toISOString(),
+        revoked_at: null, revoked_by: null,
+      }, { onConflict: 'id' });
+      if (linkErr) failureCode = 'ACCOUNT_WRITE_FAILED';
+    }
+  } catch (e) {
+    failureCode = 'PROFILE_WRITE_FAILED';
+  }
+  if (failureCode) {
+    if (created) {
+      try { await admin.auth.admin.deleteUser(user.id); } catch { }
+    }
+    return fail(failureCode);
+  }
 
   return { status: 200, body: { user: { id: user.id, email: user.email }, created } };
 }
@@ -172,8 +205,15 @@ export async function handleAccountProvision({ admin, caller, body }: any) {
     parentAgencyId = callerAgency;
     newRole = 'sub_agency';
   } else if (action === 'create_customer') {
-    if (!['agency', 'sub_agency'].includes(role) || !callerAgency) return fail('HIERARCHY_FORBIDDEN');
-    parentAgencyId = callerAgency;
+    if (role === 'platform') {
+      // MC-direct customer: CTA agency_id stays NULL; provider is forced.
+      if (!perms.includes('*') && !perms.includes(AGENCIES_CREATE_PERMISSION)) return fail('HIERARCHY_FORBIDDEN');
+      parentAgencyId = null;
+    } else if (['agency', 'sub_agency'].includes(role) && callerAgency) {
+      parentAgencyId = callerAgency;
+    } else {
+      return fail('HIERARCHY_FORBIDDEN');
+    }
     newRole = 'customer_tenant';
   } else {
     return fail('VALIDATION_ERROR');
@@ -206,8 +246,9 @@ export async function handleAccountProvision({ admin, caller, body }: any) {
     const existingParent = (prof && prof.agency_id) || (user.app_metadata && user.app_metadata.parent_agency_id) || null;
     const existingProvider = (user.app_metadata && user.app_metadata.provider_company_id) || 'default';
 
+    const expectedParent = newRole === 'customer_tenant' ? parentAgencyId : user.id;
     const sameAccount = existingRole === newRole
-      && String(existingParent || '') === String(parentAgencyId || '')
+      && String(existingParent || '') === String(expectedParent || '')
       && String(existingProvider || 'default') === providerCompanyId;
     if (!sameAccount) return fail('CONFLICT');
 
@@ -237,24 +278,70 @@ export async function handleAccountProvision({ admin, caller, body }: any) {
   try {
     if (newRole === 'agency' || newRole === 'sub_agency') {
       accountId = user.id;
-      const { error: accErr } = await admin.from('agencies').upsert({
-        id: user.id, name: b.name || fullName || email.split('@')[0],
-        provider_company_id: providerCompanyId, parent_agency_id: parentAgencyId, status: 'ACTIVE',
+      const companyId = 'company_' + user.id;
+      const companyName = b.name || fullName || email.split('@')[0];
+      const { error: compErr } = await admin.from('companies').upsert({
+        id: companyId, name: companyName, status: 'ACTIVE',
       });
-      if (accErr) failureCode = 'ACCOUNT_WRITE_FAILED';
+      if (compErr) {
+        failureCode = 'ACCOUNT_WRITE_FAILED';
+      } else {
+        const { error: accErr } = await admin.from('agencies').upsert({
+          id: user.id, company_id: companyId, name: companyName,
+          agency_code: 'AGY-' + user.id.replace(/-/g, '').slice(0, 8).toUpperCase(),
+          provider_company_id: providerCompanyId, parent_agency_id: parentAgencyId, status: 'ACTIVE', is_active: 1,
+        });
+        if (accErr) failureCode = 'ACCOUNT_WRITE_FAILED';
+      }
     }
     if (!failureCode) {
+      const profileAgencyId = (newRole === 'agency' || newRole === 'sub_agency') ? user.id : parentAgencyId;
       const { error: profErr } = await admin.from('profiles').upsert({
         user_id: user.id, username: email.split('@')[0], role: newRole,
-        agency_id: parentAgencyId, is_active: true, must_change_password: true,
+        agency_id: profileAgencyId, is_active: true, must_change_password: true,
       });
       if (profErr) failureCode = 'PROFILE_WRITE_FAILED';
+    }
+    if (!failureCode && newRole === 'customer_tenant') {
+      // Customer tenant mapping: company row + customer_tenant_agencies edge
+      // (agency_id NULL = MC-direct) + history row. Deterministic company id
+      // keeps retries idempotent.
+      accountId = 'cmp_' + user.id.replace(/-/g, '');
+      const companyName = b.name || fullName || email.split('@')[0];
+      const { error: compErr } = await admin.from('companies').upsert({
+        id: accountId, name: companyName, status: 'ACTIVE',
+      });
+      if (compErr) {
+        failureCode = 'ACCOUNT_WRITE_FAILED';
+      } else {
+        const { error: ctaErr } = await admin.from('customer_tenant_agencies').insert({
+          company_id: accountId, agency_id: parentAgencyId,
+          provider_company_id: providerCompanyId, assigned_by: caller.sub,
+        });
+        if (ctaErr && String(ctaErr.code || '') !== '23505') {
+          failureCode = 'ACCOUNT_WRITE_FAILED';
+        } else {
+          const { error: histErr } = await admin.from('customer_tenant_agency_history').insert({
+            id: crypto.randomUUID(), company_id: accountId,
+            old_agency_id: null, new_agency_id: parentAgencyId, changed_by: caller.sub,
+          });
+          if (histErr) failureCode = 'ACCOUNT_WRITE_FAILED';
+        }
+      }
     }
   } catch (e) {
     failureCode = 'ACCOUNT_WRITE_FAILED';
   }
 
   if (failureCode) {
+    try { await admin.from('agencies').delete().eq('id', user.id); } catch { /* ignore */ }
+    try { await admin.from('companies').delete().eq('id', 'company_' + user.id); } catch { /* ignore */ }
+    if (newRole === 'customer_tenant') {
+      const custCompanyId = 'cmp_' + user.id.replace(/-/g, '');
+      try { await admin.from('customer_tenant_agency_history').delete().eq('company_id', custCompanyId); } catch { /* ignore */ }
+      try { await admin.from('customer_tenant_agencies').delete().eq('company_id', custCompanyId); } catch { /* ignore */ }
+      try { await admin.from('companies').delete().eq('id', custCompanyId); } catch { /* ignore */ }
+    }
     try { await admin.auth.admin.deleteUser(user.id); } catch { /* ignore */ }
     return fail(failureCode);
   }

@@ -21,7 +21,7 @@
  */
 
 const { isUuid } = require('../database/motherCompanyBootstrap');
-const { ensureMotherCompanyAdmin, MOTHER_COMPANY } = require('../database/motherCompanyBootstrap');
+const { ensureMotherCompanyAdmin, MOTHER_COMPANY, resolveBootstrapIdentity } = require('../database/motherCompanyBootstrap');
 const {
   getSupabaseClient,
   isConfigured,
@@ -77,9 +77,13 @@ async function syncUserCompanyFromCloud(db, identity, log = console) {
 
   // Platform administrator self-heal (identity proven by the Supabase UUID,
   // never by email alone).
-  if (email === MOTHER_COMPANY.email && supabaseUserId === MOTHER_COMPANY.defaultSupabaseUserId) {
+  const mcIdentity = resolveBootstrapIdentity();
+  if (email === mcIdentity.email && supabaseUserId === mcIdentity.supabaseUserId) {
     const res = ensureMotherCompanyAdmin(db, { supabaseUserId, log });
-    const ok = !!res && (res.ok === true || res.created === true);
+    // Healthy outcomes: row created now, OR pre-existing mirror already bound
+    // to this verified UUID (created:false with matching supabaseUserId).
+    const ok = !!res && (res.ok === true || res.created === true
+      || (!!res.userId && String(res.supabaseUserId || '') === mcIdentity.supabaseUserId));
     if (!ok) return { synced: false, reason: (res && res.reason) || 'BOOTSTRAP_FAILED' };
     log.info && log.info('[cloud-sync] Mother Company mirror ensured');
     return { synced: true, reason: 'PLATFORM_ADMIN', role: 'platform', companyId: MOTHER_COMPANY.companyId, agencyId: null };

@@ -51,7 +51,7 @@ function deps(handlers, capture, over = {}) {
 const ACTIVE_AGENCY = {
   profiles: { data: [{ user_id: SUB, username: 'u', role: 'agency', agency_id: 'ag1', parent_user_id: null, must_change_password: false, is_active: true }], error: null },
   rpc: { data: null, error: null },
-  agencies: { data: [{ company_id: 'co1' }], error: null },
+  agencies: { data: [{ company_id: 'co1', status: 'ACTIVE' }], error: null },
 };
 
 describe('readCloudProfile', () => {
@@ -122,12 +122,22 @@ describe('readCloudProfile', () => {
     const r = await readCloudProfile(deps({
       profiles: { data: [{ user_id: SUB, username: 'c', role: 'customer_tenant', agency_id: 'ag9', parent_user_id: null, must_change_password: false, is_active: true }], error: null },
       rpc: { data: null, error: null },
-      agencies: { data: [], error: null },
+      agencies: { data: [{ company_id: null, status: 'ACTIVE' }], error: null },
       customer_tenant_agencies: { data: [{ company_id: 'co2' }], error: null },
     }));
     expect(r.ok).toBe(true);
     expect(r.profile.companyId).toBe('co2');
     expect(r.profile.role).toBe('customer_tenant');
+  });
+
+  it('rejects login when the linked agency is not ACTIVE', async () => {
+    const r = await readCloudProfile(deps({
+      profiles: { data: [{ user_id: SUB, username: 'u', role: 'sub_agency', agency_id: 'ag1', parent_user_id: null, must_change_password: false, is_active: true }], error: null },
+      rpc: { data: null, error: null },
+      agencies: { data: [{ company_id: 'co1', status: 'SUSPENDED' }], error: null },
+    }));
+    expect(r.ok).toBe(false);
+    expect(r.reason).toBe('AGENCY_NOT_ACTIVE');
   });
 
   it('never authorizes from a local fallback when Supabase cannot confirm', async () => {

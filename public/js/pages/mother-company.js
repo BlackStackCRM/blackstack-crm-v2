@@ -98,6 +98,8 @@ window.PageModules.motherCompany = {
           'mother_company.agencies.edit',
           'mother_company.agencies.status',
           'mother_company.agencies.admins.manage',
+          'mother_company.agencies.subagencies.create',
+          'mother_company.agencies.customers.create',
           'mother_company.audit.view',
           'mother_company.wallets.view',
           'mother_company.wallets.credit',
@@ -142,7 +144,7 @@ window.PageModules.motherCompany = {
           <div class="flex gap-stack-sm">
             ${this.can('mother_company.agencies.status') ? `<button id="mc-bulk-activate" class="rounded-lg bg-primary text-on-primary px-3 py-1.5 text-body-sm font-medium">Bulk Activate</button>
             <button id="mc-bulk-suspend" class="rounded-lg border border-outline-variant px-3 py-1.5 text-body-sm">Bulk Suspend</button>` : ''}
-            ${this.can('mother_company.agencies.edit') ? `<button id="mc-bulk-remove" class="rounded-lg border border-error/40 text-error px-3 py-1.5 text-body-sm">Bulk Remove</button>` : ''}
+            ${this.can('mother_company.agencies.edit') ? `<button id="mc-bulk-remove" class="rounded-lg border border-error/40 text-error px-3 py-1.5 text-body-sm">Bulk Archive</button>` : ''}
           </div>
           <button id="mc-bulk-clear" class="text-body-sm text-on-surface-variant underline ml-auto">Clear selection</button>
         </div>
@@ -167,6 +169,14 @@ window.PageModules.motherCompany = {
             ${this.can('mother_company.agencies.create') ? `
               <button id="mc-new" class="px-4 py-2 rounded-lg bg-primary text-on-primary text-body-sm font-medium hover:opacity-90 transition-opacity">
                 New agency
+              </button>` : ''}
+              ${this.can('mother_company.agencies.subagencies.create') ? `
+              <button id="mc-new-subagency" class="px-4 py-2 rounded-lg border border-outline-variant text-body-sm font-medium hover:bg-surface-container-high">
+                Create Sub-Agency
+              </button>` : ''}
+              ${this.can('mother_company.agencies.customers.create') ? `
+              <button id="mc-new-customer" class="px-4 py-2 rounded-lg border border-outline-variant text-body-sm font-medium hover:bg-surface-container-high">
+                Create Customer/Tenant
               </button>` : ''}
           </div>
           <div id="mc-agencies"></div>
@@ -206,10 +216,16 @@ window.PageModules.motherCompany = {
     const create = document.getElementById('mc-new');
     if (create) create.addEventListener('click', () => this.openCreateModal());
 
+    const createSubAgency = document.getElementById('mc-new-subagency');
+    if (createSubAgency) createSubAgency.addEventListener('click', () => this.openCreateSubAgencyModal(null));
+
+    const createCustomer = document.getElementById('mc-new-customer');
+    if (createCustomer) createCustomer.addEventListener('click', () => this.openCreateCustomerModal(null));
+
     // Bulk actions (parity with agency-control page).
     document.getElementById('mc-bulk-activate')?.addEventListener('click', () => this.bulkStatus('ACTIVE'));
     document.getElementById('mc-bulk-suspend')?.addEventListener('click', () => this.bulkStatus('SUSPENDED'));
-    document.getElementById('mc-bulk-remove')?.addEventListener('click', () => this.bulkRemove());
+    document.getElementById('mc-bulk-remove')?.addEventListener('click', () => this.bulkArchive());
     document.getElementById('mc-bulk-clear')?.addEventListener('click', () => { this.selectedIds = []; this.renderAgencies(); });
   },
 
@@ -384,6 +400,8 @@ window.PageModules.motherCompany = {
     const canStatus = this.can('mother_company.agencies.status');
     const canAdmins = this.can('mother_company.agencies.admins.manage');
     const canEdit = this.can('mother_company.agencies.edit');
+    const canSubAgencies = this.can('mother_company.agencies.subagencies.create');
+    const canCustomers = this.can('mother_company.agencies.customers.create');
     const allSelected = this.agencies.length > 0 && this.agencies.every((a) => this.selectedIds.includes(a.id));
 
     host.innerHTML = `
@@ -420,7 +438,9 @@ window.PageModules.motherCompany = {
                       ${canAdmins ? `<button data-action="reset-password" data-id="${this.esc(a.id)}" class="block w-full text-left px-3 py-2 text-body-sm hover:bg-surface-container-high">Reset Admin Password</button>` : ''}
                       ${canStatus && a.status !== 'ACTIVE' && a.status !== 'TERMINATED' ? `<button data-action="activate" data-id="${this.esc(a.id)}" class="block w-full text-left px-3 py-2 text-body-sm text-success hover:bg-surface-container-high">Activate</button>` : ''}
                       ${canStatus && a.status === 'ACTIVE' ? `<button data-action="suspend" data-id="${this.esc(a.id)}" class="block w-full text-left px-3 py-2 text-body-sm text-error hover:bg-surface-container-high">Suspend</button>` : ''}
-                      ${canEdit ? `<button data-action="remove" data-id="${this.esc(a.id)}" class="block w-full text-left px-3 py-2 text-body-sm text-error hover:bg-surface-container-high">Remove</button>` : ''}
+                      ${canEdit ? `<button data-action="archive" data-id="${this.esc(a.id)}" class="block w-full text-left px-3 py-2 text-body-sm text-error hover:bg-surface-container-high">Archive</button>` : ''}
+                      ${canSubAgencies && !String(a.agencyCode || '').startsWith('SUB-') ? `<button data-action="create-subagency" data-id="${this.esc(a.id)}" class="block w-full text-left px-3 py-2 text-body-sm hover:bg-surface-container-high">Create Sub-Agency</button>` : ''}
+                      ${canCustomers ? `<button data-action="create-customer" data-id="${this.esc(a.id)}" class="block w-full text-left px-3 py-2 text-body-sm hover:bg-surface-container-high">Create Customer/Tenant</button>` : ''}
                     </div>
                   </div>
                 </td>
@@ -481,7 +501,9 @@ window.PageModules.motherCompany = {
         else if (action === 'reset-password') this.openResetPasswordModal(id);
         else if (action === 'activate') this.changeStatus(id, 'ACTIVE');
         else if (action === 'suspend') this.changeStatus(id, 'SUSPENDED');
-        else if (action === 'remove') this.removeAgency(id);
+        else if (action === 'archive') this.archiveAgency(id);
+        else if (action === 'create-subagency') this.openCreateSubAgencyModal(id);
+        else if (action === 'create-customer') this.openCreateCustomerModal(id);
       });
     });
     host.querySelectorAll('[data-mc-select]').forEach((box) => {
@@ -525,20 +547,22 @@ window.PageModules.motherCompany = {
     await this.loadDashboard();
   },
 
-  async bulkRemove() {
+  async bulkArchive() {
     const ids = this.selectedIds.slice();
     if (!ids.length) return;
-    if (!window.confirm(`WARNING: This will permanently delete ${ids.length} selected agencies and ALL related data (admins, customers, history). This cannot be undone. Continue?`)) return;
-    let ok = 0;
-    for (const id of ids) {
-      try {
-        await window.API.del(`/mother-company/agencies/${id}`);
-        ok += 1;
-      } catch (e) { /* keep going */ }
+    if (!window.confirm(`WARNING: This will archive ${ids.length} selected agencies. Archived agencies are hidden from the dashboard but all history is retained. This action can be reversed via Unarchive. Continue?`)) return;
+    try {
+      const res = await window.API.patch('/mother-company/agencies/archive', { ids });
+      const ok = (res && res.archived && res.archived.length) || 0;
+      const skipped = (res && res.skipped && res.skipped.length) || 0;
+      const failed = (res && res.errors && res.errors.length) || 0;
+      this.selectedIds = [];
+      this.showToast(`${ok} archived${skipped ? `, ${skipped} skipped` : ''}${failed ? `, ${failed} failed` : ''}.`);
+      await this.loadDashboard();
+    } catch (e) {
+      const msg = this.describe(e);
+      this.showError(msg);
     }
-    this.selectedIds = [];
-    this.showToast(`${ok} of ${ids.length} agencies permanently deleted.`);
-    await this.loadDashboard();
   },
 
   showToast(message) {
@@ -549,19 +573,16 @@ window.PageModules.motherCompany = {
     setTimeout(() => el.remove(), 2500);
   },
 
-  async removeAgency(id) {
-    if (!window.confirm('WARNING: This will permanently delete the agency and ALL related data (admins, customers, history). This cannot be undone. Are you sure?')) return;
+  async archiveAgency(id) {
+    if (!window.confirm('WARNING: This will archive the agency. Archived agencies are hidden from the dashboard but all history is retained. This can be reversed via Unarchive. Are you sure?')) return;
     try {
-      await window.API.del(`/mother-company/agencies/${id}`);
+      await window.API.patch(`/mother-company/agencies/${id}/archive`);
       this.selectedIds = this.selectedIds.filter((x) => x !== id);
-      this.showToast('Agency permanently deleted.');
+      this.showToast('Agency archived.');
       await this.loadDashboard();
     } catch (e) {
       const msg = this.describe(e);
-      const fkMsg = /foreign key|constraint|RESTRICT|Cannot delete/i.test(msg)
-        ? 'Cannot delete because related records exist. Remove assigned customers or parent/child links first.'
-        : msg;
-      this.showError(fkMsg);
+      this.showError(msg);
     }
   },
 
@@ -794,6 +815,286 @@ window.PageModules.motherCompany = {
         errEl.textContent = msg;
         errEl.classList.remove('hidden');
       }
+    }
+  },
+
+  async openCreateSubAgencyModal(parentId) {
+    const host = document.getElementById('mc-modal');
+    if (!host) return;
+
+    // ── Mode 1: No parent specified — show parent selector (dashboard entry) ──
+    if (!parentId) {
+      try {
+        const res = await window.API.get(`/mother-company/agencies`);
+        const distributionAgencies = (res && res.agencies || []).filter((a) =>
+          !String(a.agencyCode || a.agency_code || '').startsWith('SUB-')
+        );
+        host.innerHTML = `
+          <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+            <div class="w-full max-w-lg rounded-xl bg-surface-container p-6 border border-outline-variant/40">
+              <h2 class="font-display text-h3 text-on-surface">Create Sub-Agency</h2>
+              <p class="font-body-sm text-body-sm text-on-surface-variant mt-1 mb-4">
+                Select the parent Distribution Agency. The sub-agency will inherit its provider.
+              </p>
+              <div id="mc-sa-parent-error" class="hidden mt-3 text-body-sm text-error"></div>
+              <div class="grid grid-cols-1 gap-2 mt-4 max-h-60 overflow-y-auto">
+                ${distributionAgencies.length
+                  ? distributionAgencies.map((a) => `
+                    <button type="button" data-parent-id="${this.esc(a.id)}" class="w-full text-left px-3 py-2 text-body-sm hover:bg-surface-container-high border border-outline-variant/30 rounded-lg">
+                      ${this.esc(a.name)} <span class="text-[12px] opacity-60">(${this.esc(a.agencyCode || a.agency_code)})</span>
+                    </button>`).join('')
+                  : '<p class="text-body-sm text-on-surface-variant">No eligible Distribution Agencies found.</p>'}
+              </div>
+              <div class="flex justify-end gap-2 mt-6">
+                <button id="mc-sa-parent-cancel" class="px-4 py-2 rounded-lg text-body-sm text-on-surface-variant hover:bg-surface-container">Cancel</button>
+              </div>
+            </div>
+          </div>`;
+        document.getElementById('mc-sa-parent-cancel').addEventListener('click', () => { host.innerHTML = ''; });
+        host.querySelectorAll('[data-parent-id]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            const pid = btn.getAttribute('data-parent-id');
+            host.innerHTML = '';
+            this.openCreateSubAgencyModal(pid);
+          });
+        });
+      } catch (e) {
+        host.innerHTML = `<div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div class="rounded-xl bg-surface-container p-6 border border-error/40">
+            <h2 class="font-display text-h3 text-on-surface">Error</h2>
+            <p class="text-body-sm text-error mt-2">${this.esc(e.message || 'Failed to load agencies')}</p>
+            <button class="px-4 py-2 rounded-lg bg-primary text-on-primary" onclick="this.closest('.fixed').remove()">OK</button>
+          </div></div>`;
+      }
+      return;
+    }
+
+    // ── Mode 2: Parent specified — show sub-agency creation form ──
+    const selectedAgency = this.agencies.find((a) => a.id === parentId) || null;
+    host.innerHTML = `
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+        <div class="w-full max-w-lg rounded-xl bg-surface-container p-6 border border-outline-variant/40">
+          <h2 class="font-display text-h3 text-on-surface">New sub-agency</h2>
+          <p class="font-body-sm text-body-sm text-on-surface-variant mt-1">
+            Creates a sub-agency under <span class="font-medium">${this.esc(selectedAgency ? selectedAgency.name : 'selected agency')}</span>. Inherits the parent's provider.
+          </p>
+          <div id="mc-sa-error" class="hidden mt-3 text-body-sm text-error"></div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-4">
+            ${this.field('mc-sa-name', 'Company name', '', true, 'Required')}
+            ${this.field('mc-sa-cname', 'Contact name', '', false, 'Optional')}
+            ${this.field('mc-sa-cemail', 'Contact email', '', false, 'name@agency.com')}
+            ${this.field('mc-sa-phone', 'Contact phone', '', false, '+91 …')}
+            ${this.field('mc-sa-city', 'City', '', false, 'Optional')}
+            ${this.field('mc-sa-pincode', 'Pincode', '', false, 'Optional')}
+          </div>
+          <div class="mt-3">
+            ${this.textarea('mc-sa-notes', 'Notes', 'Optional')}
+          </div>
+          <div class="flex justify-end gap-2 mt-6">
+            <button id="mc-sa-cancel" class="px-4 py-2 rounded-lg text-body-sm text-on-surface-variant hover:bg-surface-container">Cancel</button>
+            <button id="mc-sa-save" class="px-4 py-2 rounded-lg bg-primary text-on-primary text-body-sm font-medium">Create sub-agency</button>
+          </div>
+        </div>
+      </div>`;
+
+    const close = () => { host.innerHTML = ''; };
+    document.getElementById('mc-sa-cancel').addEventListener('click', close);
+    document.getElementById('mc-sa-save').addEventListener('click', async () => {
+      const errEl = document.getElementById('mc-sa-error');
+      const val = (id) => (document.getElementById(id) || {}).value || '';
+      const payload = {
+        name: val('mc-sa-name').trim(),
+        contact_name: val('mc-sa-cname').trim(),
+        contact_email: val('mc-sa-cemail').trim(),
+        contact_phone: val('mc-sa-phone').trim(),
+        city: val('mc-sa-city').trim(),
+        pincode: val('mc-sa-pincode').trim(),
+        notes: val('mc-sa-notes').trim(),
+      };
+      try {
+        await window.API.post(`/mother-company/agencies/${encodeURIComponent(parentId)}/sub-agencies`, payload);
+        close();
+        this.clearError();
+        await this.loadDashboard();
+      } catch (e) {
+        const fields = (e && e.body && e.body.error && e.body.error.fields) || (e && e.fields) || null;
+        const msg = fields
+          ? Object.entries(fields).map(([k, v]) => `${k}: ${v}`).join(' · ')
+          : this.describe(e);
+        if (errEl) {
+          errEl.textContent = msg;
+          errEl.classList.remove('hidden');
+        }
+      }
+    });
+  },
+
+  async openCreateCustomerModal(agencyId) {
+    const host = document.getElementById('mc-modal');
+    if (!host) return;
+
+    // ── Mode 1: No agency specified — show parent type selector (dashboard entry) ──
+    if (!agencyId) {
+      host.innerHTML = `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div class="w-full max-w-lg rounded-xl bg-surface-container p-6 border border-outline-variant/40">
+            <h2 class="font-display text-h3 text-on-surface">Create Customer / Tenant</h2>
+            <p class="font-body-sm text-body-sm text-on-surface-variant mt-1 mb-4">
+              Select the parent type for this customer/tenant.
+            </p>
+            <div id="mc-ct-type-error" class="hidden mt-3 text-body-sm text-error"></div>
+            <div class="grid grid-cols-1 gap-3 mt-4">
+              <button type="button" data-parent-type="mother_company" class="w-full text-left px-3 py-2 text-body-sm hover:bg-surface-container-high border border-outline-variant/30 rounded-lg">
+                <span class="font-medium">Mother Company</span>
+                <span class="text-[12px] opacity-60 block">Customer directly under the Mother Company provider</span>
+              </button>
+              <button type="button" data-parent-type="distribution_agency" class="w-full text-left px-3 py-2 text-body-sm hover:bg-surface-container-high border border-outline-variant/30 rounded-lg">
+                <span class="font-medium">Distribution Agency</span>
+                <span class="text-[12px] opacity-60 block">Customer under a specific Distribution Agency</span>
+              </button>
+              <button type="button" data-parent-type="sub_agency" class="w-full text-left px-3 py-2 text-body-sm hover:bg-surface-container-high border border-outline-variant/30 rounded-lg">
+                <span class="font-medium">Sub-Agency</span>
+                <span class="text-[12px] opacity-60 block">Customer under a Sub-Agency (linked to its owning Distribution Agency)</span>
+              </button>
+            </div>
+            <div class="flex justify-end gap-2 mt-6">
+              <button id="mc-ct-type-cancel" class="px-4 py-2 rounded-lg text-body-sm text-on-surface-variant hover:bg-surface-container">Cancel</button>
+            </div>
+          </div>
+        </div>`;
+      document.getElementById('mc-ct-type-cancel').addEventListener('click', () => { host.innerHTML = ''; });
+      host.querySelectorAll('[data-parent-type]').forEach((btn) => {
+        btn.addEventListener('click', async (e) => {
+          const type = btn.getAttribute('data-parent-type');
+          host.innerHTML = '';
+          if (type === 'mother_company') {
+            this.openCreateCustomerForm(null, 'mother_company');
+          } else if (type === 'distribution_agency') {
+            await this.openCustomerParentAgencySelector('distribution_agency');
+          } else if (type === 'sub_agency') {
+            await this.openCustomerParentAgencySelector('sub_agency');
+          }
+        });
+      });
+      return;
+    }
+
+    // ── Mode 2: Agency specified — show customer creation form directly ──
+    const selectedAgency = this.agencies.find((a) => a.id === agencyId) || null;
+    const isSubAgency = selectedAgency && String(selectedAgency.agencyCode || selectedAgency.agency_code || '').startsWith('SUB-');
+    const parentType = isSubAgency ? 'sub_agency' : 'distribution_agency';
+    this.openCreateCustomerForm(agencyId, parentType, selectedAgency ? selectedAgency.name : null);
+  },
+
+  /** Show the customer creation form with a resolved parent. */
+  async openCreateCustomerForm(agencyId, parentType, parentName) {
+    const host = document.getElementById('mc-modal');
+    if (!host) return;
+    host.innerHTML = `
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+        <div class="w-full max-w-lg rounded-xl bg-surface-container p-6 border border-outline-variant/40">
+          <h2 class="font-display text-h3 text-on-surface">New customer / tenant</h2>
+          <p class="font-body-sm text-body-sm text-on-surface-variant mt-1">
+            ${parentType === 'mother_company'
+              ? 'Creates a customer/tenant directly under the Mother Company provider. No Distribution Agency relationship is created.'
+              : `Assigns a customer company to <span class="font-medium">${this.esc(parentName || 'selected agency')}</span>.${parentType === 'sub_agency' ? ' The customer will also be linked to the sub-agency\u2019s owning Distribution Agency.' : ''}`}
+          </p>
+          <div id="mc-ct-error" class="hidden mt-3 text-body-sm text-error"></div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-4">
+            ${this.field('mc-ct-name', 'Customer name', '', true, 'Required')}
+          </div>
+          <div class="flex justify-end gap-2 mt-6">
+            <button id="mc-ct-cancel" class="px-4 py-2 rounded-lg text-body-sm text-on-surface-variant hover:bg-surface-container">Cancel</button>
+            <button id="mc-ct-save" class="px-4 py-2 rounded-lg bg-primary text-on-primary text-body-sm font-medium">Create customer</button>
+          </div>
+        </div>
+      </div>`;
+
+    const close = () => { host.innerHTML = ''; };
+    document.getElementById('mc-ct-cancel').addEventListener('click', close);
+    document.getElementById('mc-ct-save').addEventListener('click', async () => {
+      const errEl = document.getElementById('mc-ct-error');
+      const val = (id) => (document.getElementById(id) || {}).value || '';
+      const payload = {
+        name: val('mc-ct-name').trim(),
+        parent_type: parentType,
+      };
+      try {
+        if (parentType === 'mother_company') {
+          await window.API.post('/mother-company/customer-tenants', payload);
+        } else {
+          await window.API.post(`/mother-company/agencies/${encodeURIComponent(agencyId)}/customer-tenants`, { ...payload, parent_type: parentType });
+        }
+        close();
+        this.clearError();
+        await this.loadDashboard();
+      } catch (e) {
+        const fields = (e && e.body && e.body.error && e.body.error.fields) || (e && e.fields) || null;
+        const msg = fields
+          ? Object.entries(fields).map(([k, v]) => `${k}: ${v}`).join(' · ')
+          : this.describe(e);
+        if (errEl) {
+          errEl.textContent = msg;
+          errEl.classList.remove('hidden');
+        }
+      }
+    });
+  },
+
+  /** Show a selector for Distribution Agencies or Sub-Agencies as customer parent. */
+  async openCustomerParentAgencySelector(parentType) {
+    const host = document.getElementById('mc-modal');
+    if (!host) return;
+    try {
+      const res = await window.API.get(`/mother-company/agencies`);
+      const agencies = res && res.agencies || [];
+      let options;
+      if (parentType === 'distribution_agency') {
+        options = agencies.filter((a) => !String(a.agencyCode || a.agency_code || '').startsWith('SUB-'));
+      } else {
+        options = agencies.filter((a) => String(a.agencyCode || a.agency_code || '').startsWith('SUB-'));
+      }
+      host.innerHTML = `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div class="w-full max-w-lg rounded-xl bg-surface-container p-6 border border-outline-variant/40">
+            <h2 class="font-display text-h3 text-on-surface">Select ${parentType === 'distribution_agency' ? 'Distribution Agency' : 'Sub-Agency'}</h2>
+            <p class="font-body-sm text-body-sm text-on-surface-variant mt-1 mb-4">
+              Select the parent ${parentType} for this customer/tenant.
+            </p>
+            <div id="mc-ct-parent-error" class="hidden mt-3 text-body-sm text-error"></div>
+            <div class="grid grid-cols-1 gap-2 mt-4 max-h-60 overflow-y-auto">
+              ${options.length
+                ? options.map((a) => {
+                    const parentInfo = parentType === 'sub_agency'
+                      ? ` <span class="text-[12px] opacity-60 block">Owning DA: ${this.esc(a.parentDistributionAgencyCode || a.parent_distribution_agency_code || '—')}</span>`
+                      : '';
+                    return `
+                      <button type="button" data-parent-id="${this.esc(a.id)}" class="w-full text-left px-3 py-2 text-body-sm hover:bg-surface-container-high border border-outline-variant/30 rounded-lg">
+                        ${this.esc(a.name)} <span class="text-[12px] opacity-60">(${this.esc(a.agencyCode || a.agency_code)})</span>${parentInfo}
+                      </button>`;
+                  }).join('')
+                : `<p class="text-body-sm text-on-surface-variant">No eligible ${parentType.replace(/_/g, ' ')}s found.</p>`}
+            </div>
+            <div class="flex justify-end gap-2 mt-6">
+              <button id="mc-ct-parent-cancel" class="px-4 py-2 rounded-lg text-body-sm text-on-surface-variant hover:bg-surface-container">Cancel</button>
+            </div>
+          </div>
+        </div>`;
+      document.getElementById('mc-ct-parent-cancel').addEventListener('click', () => { host.innerHTML = ''; });
+      host.querySelectorAll('[data-parent-id]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          const pid = btn.getAttribute('data-parent-id');
+          host.innerHTML = '';
+          this.openCreateCustomerForm(pid, parentType);
+        });
+      });
+    } catch (e) {
+      host.innerHTML = `<div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+        <div class="rounded-xl bg-surface-container p-6 border border-error/40">
+          <h2 class="font-display text-h3 text-on-surface">Error</h2>
+          <p class="text-body-sm text-error mt-2">${this.esc(e.message || 'Failed to load agencies')}</p>
+          <button class="px-4 py-2 rounded-lg bg-primary text-on-primary" onclick="this.closest('.fixed').remove()">OK</button>
+        </div></div>`;
     }
   },
 

@@ -62,49 +62,37 @@ async function resolveCallerCloud(deps) {
   const sub = decoded && decoded.payload && decoded.payload.sub;
   if (!sub) return null;
 
-  // 3. Create authenticated client
-  let client;
-  try {
-    client = createAuthedClient(token);
-  } catch (e) {
-    return null;
-  }
+  // 4-6. Read cloud profile, visible agency IDs, and wallet/billing scope in
+  //      parallel — all three are independent Supabase calls keyed on the same
+  //      token and do not depend on each other's results. Previously awaited
+  //      sequentially, tripling the per-request latency on slow links.
+  const callerDeps = {
+    getUserAccessToken: async () => token,
+    createAuthedClient: (t) => createAuthedClient(t),
+    decodeToken,
+    timeoutMs,
+    log,
+  };
+  const [profileSettled, visibleSettled, scopeSettled] = await Promise.allSettled([
+    readCloudProfile(callerDeps),
+    readVisibleAgencyIds(callerDeps),
+    readAccessibleCompanyIds(callerDeps),
+  ]);
 
-  // 4. Read cloud profile (authoritative hierarchy role, agency_id, etc.)
-  let profileResult;
-  try {
-    profileResult = await readCloudProfile({
-      getUserAccessToken: async () => token,
-      createAuthedClient: (t) => createAuthedClient(t),
-      decodeToken,
-      timeoutMs,
-      log,
-    });
-  } catch (e) {
-    log.warn && log.warn('[resolveCallerCloud] readCloudProfile failed:', e.message);
-    return null;
+  let profileResult = profileSettled.status === 'fulfilled' ? profileSettled.value : null;
+  if (profileSettled.status === 'rejected') {
+    log.warn && log.warn('[resolveCallerCloud] readCloudProfile failed:', profileSettled.reason?.message);
   }
 
   if (!profileResult || profileResult.ok !== true) {
     log.warn && log.warn('[resolveCallerCloud] profile unavailable:', profileResult && profileResult.reason);
     return null;
   }
-
   const profile = profileResult.profile;
 
-  // 5. Read visible agency IDs (RLS-scoped subtree)
-  let visibleResult;
-  try {
-    visibleResult = await readVisibleAgencyIds({
-      getUserAccessToken: async () => token,
-      createAuthedClient: (t) => createAuthedClient(t),
-      decodeToken,
-      timeoutMs,
-      log,
-    });
-  } catch (e) {
-    log.warn && log.warn('[resolveCallerCloud] readVisibleAgencyIds failed:', e.message);
-    return null;
+  let visibleResult = visibleSettled.status === 'fulfilled' ? visibleSettled.value : null;
+  if (visibleSettled.status === 'rejected') {
+    log.warn && log.warn('[resolveCallerCloud] readVisibleAgencyIds failed:', visibleSettled.reason?.message);
   }
 
   if (!visibleResult || visibleResult.ok !== true) {
@@ -112,18 +100,9 @@ async function resolveCallerCloud(deps) {
     return null;
   }
 
-  // 6. Read wallet/billing scope (accessible companies, account info)
-  let scopeResult;
-  try {
-    scopeResult = await readAccessibleCompanyIds({
-      getUserAccessToken: async () => token,
-      createAuthedClient: (t) => createAuthedClient(t),
-      decodeToken,
-      timeoutMs,
-      log,
-    });
-  } catch (e) {
-    log.warn && log.warn('[resolveCallerCloud] readAccessibleCompanyIds failed:', e.message);
+  let scopeResult = scopeSettled.status === 'fulfilled' ? scopeSettled.value : { ok: false, reason: 'SCOPE_ERROR' };
+  if (scopeSettled.status === 'rejected') {
+    log.warn && log.warn('[resolveCallerCloud] readAccessibleCompanyIds failed:', scopeSettled.reason?.message);
     scopeResult = { ok: false, reason: 'SCOPE_ERROR' };
   }
 

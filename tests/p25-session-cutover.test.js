@@ -120,7 +120,27 @@ Module._load = function (request, parent, isMain) {
       getAnonKey: () => 'anon',
       getServiceRoleKey: () => null,
       getProjectRef: () => null,
-      supabaseCreateClient: () => ({}),
+      supabaseCreateClient: () => ({
+        rpc: async (name) => (name === 'current_mc_provider_company_id'
+          ? { data: 'default', error: null }
+          : { data: null, error: null }),
+        from: () => ({
+          select: () => ({
+            eq: () => ({
+              limit: async () => ({ data: [{ user_id: GOOD_UID, is_active: true }], error: null }),
+            }),
+          }),
+        }),
+      }),
+    };
+  }
+  if (String(request).endsWith('auth/userTokenProvider')) {
+    return {
+      getUserAccessToken: async () => makeJwt(
+        { alg: 'RS256', kid: 'k' },
+        { sub: GOOD_UID, exp: Math.floor(Date.now() / 1000) + 600 },
+      ),
+      resetCache: () => {},
     };
   }
   return origLoad.call(this, request, parent, isMain);
@@ -181,7 +201,7 @@ describe('P2.5-D: legacy flow unaffected when flag OFF (pre-cutover default)', (
       const { SessionManager } = require(path.join(ROOT, 'server/auth/session.js'));
       const legacy = SessionManager.createSession(
         { id: 'usr_mirror', email: 'x@blackstack.local', full_name: 'X', role: 'USER' },
-        { companyId: 'cmp1', permissions: [], roleIds: [], sessionId: 'sess_y' },
+        { companyId: 'cmp1', permissions: [], roleIds: [], sessionId: 'sess_y', hierarchyRole: 'customer_tenant', agencyId: null },
       );
       delete require.cache[require.resolve(path.join(ROOT, 'server/middleware/auth.js'))];
       const mw = middleware();

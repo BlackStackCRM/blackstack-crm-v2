@@ -56,6 +56,13 @@ function isUuid(v) {
   return UUID_RE.test(String(v || ''));
 }
 
+function resolveBootstrapIdentity(env = process.env) {
+  return {
+    email: String(env.BOOTSTRAP_ADMIN_EMAIL || '').trim().toLowerCase() || MOTHER_COMPANY.email,
+    supabaseUserId: isUuid(env.BOOTSTRAP_ADMIN_SUPABASE_ID) ? String(env.BOOTSTRAP_ADMIN_SUPABASE_ID).trim() : MOTHER_COMPANY.defaultSupabaseUserId,
+  };
+}
+
 /** Normalize an adapter (get/run/all) or a raw node:sqlite handle. */
 function accessors(conn) {
   if (conn && typeof conn.get === 'function' && typeof conn.run === 'function') {
@@ -82,8 +89,9 @@ function ensureMotherCompanyAdmin(conn, opts = {}) {
   // never by email alone. Refuse to grant the platform mirror to a Supabase
   // identity that is not the Mother Company's verified UUID. (Legacy bootstrap
   // with no supabaseUserId — e.g. seed — remains allowed.)
+  const identity = resolveBootstrapIdentity();
   if (opts.supabaseUserId && isUuid(opts.supabaseUserId)
-      && opts.supabaseUserId !== MOTHER_COMPANY.defaultSupabaseUserId) {
+      && opts.supabaseUserId !== identity.supabaseUserId) {
     log.warn && log.warn('[bootstrap] refusing platform mirror for non-Mother-Company Supabase id');
     return { ok: false, reason: 'NOT_PLATFORM_ADMIN' };
   }
@@ -92,7 +100,7 @@ function ensureMotherCompanyAdmin(conn, opts = {}) {
 
   const requestedUid = isUuid(opts.supabaseUserId)
     ? String(opts.supabaseUserId)
-    : (isUuid(process.env.BOOTSTRAP_ADMIN_SUPABASE_ID) ? process.env.BOOTSTRAP_ADMIN_SUPABASE_ID : mc.defaultSupabaseUserId);
+    : identity.supabaseUserId;
 
   // The default tenant company must exist for the FK.
   run('INSERT OR IGNORE INTO companies (id, name, status) VALUES (?, ?, ?)', [mc.companyId, 'BlackStack Default Company', 'ACTIVE']);
@@ -113,7 +121,7 @@ function ensureMotherCompanyAdmin(conn, opts = {}) {
       WHERE id = ? OR lower(username) = lower(?) OR lower(email) = lower(?)
          OR (supabase_user_id IS NOT NULL AND supabase_user_id = ?)
       LIMIT 1`,
-    [mc.id, mc.username, mc.email, requestedUid],
+    [mc.id, mc.username, identity.email, requestedUid],
   );
 
   if (!existing) {
@@ -122,7 +130,7 @@ function ensureMotherCompanyAdmin(conn, opts = {}) {
          (id, company_id, username, email, password_hash, full_name, role, status,
           hierarchy_role, supabase_user_id, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-      [mc.id, mc.companyId, mc.username, mc.email, mc.cloudAuthOnlyHash, mc.fullName, mc.role, mc.status, requestedUid],
+      [mc.id, mc.companyId, mc.username, identity.email, mc.cloudAuthOnlyHash, mc.fullName, mc.role, mc.status, requestedUid],
     );
     run('INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?, ?)', [mc.id, 'role_admin']);
     log.info && log.info(`[mother-company-bootstrap] created Mother Company admin mirror row (supabase_user_id=${requestedUid})`);
@@ -142,4 +150,4 @@ function ensureMotherCompanyAdmin(conn, opts = {}) {
   return { created: false, userId: existing.id, supabaseUserId: effectiveUid };
 }
 
-module.exports = { ensureMotherCompanyAdmin, MOTHER_COMPANY, isUuid };
+module.exports = { ensureMotherCompanyAdmin, MOTHER_COMPANY, isUuid, resolveBootstrapIdentity };

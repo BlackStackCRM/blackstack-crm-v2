@@ -276,6 +276,10 @@ class AuthService {
       if (refreshToken) {
         try {
           require('../auth/refreshTokenSink').persistRefreshToken(refreshToken);
+          // NEW LOGIN = NEW IDENTITY: drop any cached access token minted for
+          // the PREVIOUS user, or request-scoped cloud calls keep running
+          // under the old identity until the cache expires.
+          require('../auth/userTokenProvider').resetCache();
         } catch { /* sink not configured (e.g. tests) — non-fatal */ }
       }
       // Return the session access token too: with the ANON key the only way a
@@ -405,6 +409,12 @@ class AuthService {
     // platform operation. Failure is non-fatal: the local session is already
     // revoked above, and a stale refresh token is rotated/invalidated by
     // Supabase reuse-detection on the next restore attempt.
+    // Drop cached cloud access token + stored refresh token on logout so no
+    // request-scoped cloud call can run under the signed-out identity.
+    try {
+      require('../auth/userTokenProvider').resetCache();
+      require('../auth/refreshTokenSink').clearRefreshToken();
+    } catch { /* non-fatal */ }
     (async () => {
       try {
         const { isConfigured, getSupabaseClient } = require('../config/supabase');

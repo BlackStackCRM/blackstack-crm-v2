@@ -193,6 +193,73 @@ router.post('/agencies/:id/status',
     }
   });
 
+// ── Sub-agency creation ──────────────────────────────────────────────────────
+// Creates a sub-agency under a distribution agency. The sub-agency inherits
+// the parent's provider_company_id. A sub-agency cannot be a parent itself.
+
+router.post('/agencies/:id/sub-agencies',
+  requireMotherCompany(P.AGENCIES_SUBAGENCIES),
+  async (req, res, next) => {
+    try {
+      const service = svc();
+      const subAgency = await service.createSubAgencySupabaseFirst({
+        parentId: req.params.id,
+        payload: req.body || {},
+        actor: req.user,
+        providerCompanyId: req.user.companyId,
+        req,
+      });
+      res.status(201).json(successResponse({ agency: subAgency }, 201));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+// ── Customer / tenant creation ───────────────────────────────────────────────
+// Creates a customer/tenant assigned to an agency (distribution or sub-agency).
+// The customer is a company row + customer_tenant_agencies mapping.
+// Supports three parent types via the parentType body field:
+//   - mother_company: customer directly under the MC provider (no agency)
+//   - distribution_agency: customer linked to the :id agency (must be a DA)
+//   - sub_agency: customer linked to :id (sub-agency) AND its owning DA
+
+router.post('/mother-company/customer-tenants',
+  requireMotherCompany(P.AGENCIES_CUSTOMERS),
+  async (req, res, next) => {
+    try {
+      const service = svc();
+      const customer = await service.createCustomerTenantSupabaseFirst({
+        parentType: 'mother_company',
+        payload: req.body || {},
+        actor: req.user,
+        providerCompanyId: req.user.companyId,
+        req,
+      });
+      res.status(201).json(successResponse({ customer }, 201));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+router.post('/agencies/:id/customer-tenants',
+  requireMotherCompany(P.AGENCIES_CUSTOMERS),
+  async (req, res, next) => {
+    try {
+      const service = svc();
+      const customer = await service.createCustomerTenantSupabaseFirst({
+        parentType: (req.body && req.body.parent_type) || 'distribution_agency',
+        agencyId: req.params.id,
+        payload: req.body || {},
+        actor: req.user,
+        providerCompanyId: req.user.companyId,
+        req,
+      });
+      res.status(201).json(successResponse({ customer }, 201));
+    } catch (err) {
+      next(err);
+    }
+  });
+
 // ── Agency administrators ────────────────────────────────────────────────────
 
 router.get('/agencies/:id/administrators',
@@ -239,8 +306,10 @@ router.post('/agencies/:id/administrators',
       }
       const service = svc();
       let agency = null;
+      let cloudAgencyId = null;
       try {
         agency = await service.getByIdFromSupabase(req.params.id);
+        cloudAgencyId = agency && agency.id;
       } catch (supabaseErr) {
         console.warn('[mother-company] Supabase single-agency lookup failed, falling back to local SQLite:', supabaseErr.message);
         agency = service.getForCompany(req.params.id, req.user.companyId);
@@ -255,6 +324,17 @@ router.post('/agencies/:id/administrators',
           agency = localByCode;
         }
       }
+      if (!cloudAgencyId && agency && agency.agency_code) {
+        try {
+          const { getSupabaseClient: getCloudClient } = require('../config/supabase');
+          const cloudClient = (await service._userScopedClient()) || getCloudClient();
+          const cloudByCode = await service._findSupabaseAgency(cloudClient, agency.agency_code);
+          if (cloudByCode) cloudAgencyId = cloudByCode.id;
+        } catch (cloudResolveErr) {
+          console.warn('[mother-company] cloud agency resolution by code failed:', cloudResolveErr.message);
+        }
+      }
+      const provisioningAgencyId = cloudAgencyId || (agency && agency.id) || localAgencyId;
       const normalizedEmail = String(email || '').trim().toLowerCase();
       const existingLocal = service.db.get('SELECT id, status FROM users WHERE lower(trim(email)) = ?', [normalizedEmail]);
       const existingLink = existingLocal && service.db.get(
@@ -279,19 +359,26 @@ router.post('/agencies/:id/administrators',
       }
 
       let identity = null;
+      const { getUserAccessToken } = require('../auth/userTokenProvider');
+      const cloudCallerJwt = useProvisioning ? await getUserAccessToken() : null;
+      if (useProvisioning && !cloudCallerJwt) {
+        throw new AppError('Cannot provision administrator: no cloud session for the provisioning service.', 'PROVISION_NO_CLOUD_SESSION', 502);
+      }
       if (useProvisioning) {
         identity = await provision.provisionAgencyAuthUser({
           email: normalizedEmail,
           password,
-          agencyId: (agency && agency.id) || localAgencyId,
-          callerJwt: req.headers.authorization,
+          agencyId: provisioningAgencyId,
+          fullName,
+          username,
+          callerJwt: cloudCallerJwt ? `Bearer ${cloudCallerJwt}` : req.headers.authorization,
         });
       } else if (sb) {
         identity = await ensureAgencyAuthUser(sb, {
           email: normalizedEmail,
           username,
           password,
-          agencyId: (agency && agency.id) || localAgencyId,
+          agencyId: provisioningAgencyId,
           existingUser: authMatch,
         });
       }
@@ -314,7 +401,7 @@ router.post('/agencies/:id/administrators',
           if (useProvisioning) {
             // Trusted rollback: remove the freshly created Auth identity so a
             // failed local write never leaves an orphaned Supabase user.
-            await provision.rollbackProvisionedUser({ userId: identity.user.id, callerJwt: req.headers.authorization });
+            await provision.rollbackProvisionedUser({ userId: identity.user.id, callerJwt: cloudCallerJwt ? `Bearer ${cloudCallerJwt}` : req.headers.authorization });
           } else if (sb) {
             const { error: cleanupError } = await sb.auth.admin.deleteUser(identity.user.id);
             if (cleanupError && cleanupError.code !== 'user_not_found') {
@@ -333,7 +420,7 @@ router.post('/agencies/:id/administrators',
           user_id: identity.user.id,
           username: String(username || normalizedEmail).trim().toLowerCase(),
           role: 'agency',
-          agency_id: (agency && agency.id) || localAgencyId,
+          agency_id: provisioningAgencyId,
           parent_user_id: null,
           must_change_password: true,
           is_active: true,
@@ -349,7 +436,7 @@ router.post('/agencies/:id/administrators',
         const adminLinkId = identity.user.id; // Use the Auth user ID as the admin link ID
         const adminLinkPayload = {
           id: adminLinkId,
-          agency_id: (agency && agency.id) || localAgencyId,
+          agency_id: provisioningAgencyId,
           user_id: identity.user.id,
           full_name: fullName,
           email: normalizedEmail,
@@ -478,7 +565,7 @@ router.delete('/agencies/:id/administrators/:adminId',
             .select('id')
             .eq('agency_code', req.params.id)
             .limit(1);
-          if (error) throw new Error(error.message || 'Supabase lookup failed');
+          if (error) throw new AppError(error.message || 'Supabase lookup failed', 'SUPABASE_LOOKUP_FAILED', 502);
           if (data && data[0]) cloudAgencyId = data[0].id;
         }
       }
@@ -499,7 +586,7 @@ router.delete('/agencies/:id/administrators/:adminId',
       // 1. Revoke in Supabase (authoritative) - set status to REVOKED
       const { isConfigured, getSupabaseClient } = require('../config/supabase');
       if (!isConfigured()) {
-        throw new Error('Supabase not configured');
+        throw new AppError('Supabase not configured', 'SUPABASE_NOT_CONFIGURED', 503);
       }
       const client = getSupabaseClient();
 
@@ -537,103 +624,252 @@ router.delete('/agencies/:id/administrators/:adminId',
     }
   });
 
-// ── Agency removal (hard delete) ───────────────────────────────────────────
-// FIX (UI parity task): the Mother Company page now offers the same full
-// Actions menu as the Agency Control page. removeSubAgency() is the audited
-// hard-delete path: transactional child-table cleanup (customers, parent
-// links, admins, status history, cloud_sync rows) followed by cloud deletes
-// with the local→cloud id mapping. Scope note: this route is guarded by
-// requireMotherCompany(AGENCIES_EDIT), so only a Mother Company operator can
-// reach it — the service's internal callerAgency scope check does not apply
-// because the operator is not an agency_administrator; the permission guard
-// is the admission control here.
-router.delete('/agencies/:id',
+// ── Agency archive / unarchive (Migration 114 soft-delete model) ──────────────
+// "Remove" means archive: set archived_at + archived_by, retain all history.
+// Permanent deletion is PROHIBITED for this release. Migration 115 is deferred.
+// Provider isolation is enforced server-side: provider_company_id must match
+// the caller's provider company (req.user.companyId). The service-role client
+// bypasses RLS, so explicit provider checks are mandatory.
+
+// Helper: check whether the local agencies table has archive columns
+// (Migration 114 not yet applied locally means columns may be missing).
+function hasLocalArchiveColumns(db) {
+  try {
+    const cols = db.prepare('PRAGMA table_info(agencies)').all();
+    return cols.some(c => c.name === 'archived_at') && cols.some(c => c.name === 'archived_by');
+  } catch { return false; }
+}
+
+/**
+ * Detect whether a Supabase/PostgREST error indicates a missing archived_at column.
+ * PostgREST reports this as PostgreSQL undefined_column (42703) or schema-cache lookup failure (PGRST204).
+ * Only treat it as the compatibility case when the error names the column we are checking.
+ */
+function isMissingArchivedAtColumn(error) {
+  if (!error) return false;
+  const message = String(error.message || error);
+  if (!/\barchived_at\b/i.test(message)) return false;
+  return String(error.code || '') === '42703'
+    || /(?:does not exist|not found|unknown column|schema cache)/i.test(message);
+}
+
+// Resolve cloud agency ID from UUID or agency_code using a Supabase client.
+async function resolveCloudAgencyId(mcClient, idOrCode) {
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (uuidRe.test(idOrCode)) return idOrCode;
+  const { data, error } = await mcClient
+    .from('agencies')
+    .select('id')
+    .eq('agency_code', idOrCode)
+    .limit(1);
+  if (error) throw new AppError(error.message || 'Supabase lookup failed', 'SUPABASE_AGENCY_LOOKUP_FAILED', 502);
+  if (!data || !data[0]) throw new NotFoundError('Agency', idOrCode);
+  return data[0].id;
+}
+
+// Fetch agency row and enforce provider isolation. Returns the agency row.
+// Handles missing archived_at/archived_by columns gracefully (Migration 114 not applied).
+async function getAgencyAndEnforceProvider(mcClient, cloudAgencyId, callerCompanyId) {
+  // First try with archive columns
+  let { data, error } = await mcClient
+    .from('agencies')
+    .select('id, agency_code, provider_company_id, archived_at, archived_by')
+    .eq('id', cloudAgencyId)
+    .limit(1);
+
+  // Retry without archive columns if they don't exist (Migration 114 not applied)
+  if (error && isMissingArchivedAtColumn(error)) {
+    const retry = await mcClient
+      .from('agencies')
+      .select('id, agency_code, provider_company_id')
+      .eq('id', cloudAgencyId)
+      .limit(1);
+    data = retry.data;
+    error = retry.error;
+  }
+
+  if (error) throw new AppError(error.message || 'Supabase agency lookup failed', 'SUPABASE_AGENCY_LOOKUP_FAILED', 502);
+  if (!data || data.length === 0) throw new NotFoundError('Agency', cloudAgencyId);
+  const agency = data[0];
+  // Provider isolation: service-role bypasses RLS, so enforce server-side.
+  if (agency.provider_company_id !== callerCompanyId) {
+    throw new AuthorizationError('Agency belongs to a different provider company.');
+  }
+  return agency;
+}
+
+// Apply archive markers to the local mirror (no-op if columns don't exist yet).
+function archiveLocalAgency(db, agencyId, agencyCode, now, archivedBy) {
+  try {
+    db.run(
+      'UPDATE agencies SET archived_at = ?, archived_by = ? WHERE id = ? AND provider_company_id = ? AND archived_at IS NULL',
+      [now, archivedBy, agencyId, archivedBy]
+    );
+  } catch (e) {
+    // Column may not exist locally yet (Migration 114 not applied) — warn only.
+    console.warn('[mother-company] local archive skipped:', e.message);
+  }
+}
+
+function unarchiveLocalAgency(db, agencyId, archivedBy) {
+  try {
+    db.run(
+      'UPDATE agencies SET archived_at = NULL, archived_by = NULL WHERE id = ? AND provider_company_id = ? AND archived_at IS NOT NULL',
+      [agencyId, archivedBy]
+    );
+  } catch (e) {
+    console.warn('[mother-company] local unarchive skipped:', e.message);
+  }
+}
+
+// ── Single Archive ────────────────────────────────────────────────────────────
+router.patch('/agencies/:id/archive',
   requireMotherCompany(P.AGENCIES_EDIT),
   async (req, res, next) => {
     try {
-      // Supabase-first: delete from Supabase, then local mirror.
-      // PHASE 4.4 FIX: use the SAME resolved client as every other MC endpoint.
-      // Previously this route used getSupabaseClient() (ANON). Under RLS there
-      // is no DELETE policy for anon/authenticated, so the delete silently
-      // affected 0 rows and the follow-up lookup returned
-      // NotFoundError "Agency with ID ... not found" while the agency still
-      // existed in Supabase. We now resolve the cloud ID first via the
-      // user-scoped client (read is RLS-authorised for the MC admin via
-      // migration 108's visible_agency_ids MC seed), then attempt the delete
-      // and FAIL LOUDLY when RLS denied it (0 rows) instead of pretending.
       const service = svc();
-      const { getResolvedSupabaseClient, AgencyService: AS } = require('../services/agency.service');
-      const mcClient = await getResolvedSupabaseClient(service || new AS(getConn()));
+      const mcClient = getMotherCompanyClient() || await new AgencyService(getConn())._userScopedClient();
+      const db = getConn();
+      const callerCompanyId = req.user.companyId;
+      const archivedBy = req.user.supabaseUserId || req.user.userId;
+      const now = new Date().toISOString();
 
-      // Resolve cloud agency ID (accepts cloud UUID or agency_code).
-      let cloudAgencyId = req.params.id;
-      const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-      if (!uuidRe.test(req.params.id)) {
-        const { data, error } = await mcClient
-          .from('agencies')
-          .select('id')
-          .eq('agency_code', req.params.id)
-          .limit(1);
-        if (error) throw new Error(error.message || 'Supabase lookup failed');
-        if (!data || !data[0]) {
-          throw new NotFoundError('Agency', req.params.id);
-        }
-        cloudAgencyId = data[0].id;
+      const cloudAgencyId = await resolveCloudAgencyId(mcClient, req.params.id);
+      const agency = await getAgencyAndEnforceProvider(mcClient, cloudAgencyId, callerCompanyId);
+
+      if (agency.archived_at) {
+        throw new ValidationError('Agency is already archived.', { agency_code: agency.agency_code });
       }
 
-      // Verify the agency EXISTS and is inside the MC provider scope before
-      // attempting deletion (fail-closed; never delete on a failed lookup).
-      const existing = await mcClient
+      // Archive in Supabase — MUST fail clearly if archived_at/archived_by columns don't exist.
+      const { error: archiveError } = await mcClient
         .from('agencies')
-        .select('id, agency_code, provider_company_id')
-        .eq('id', cloudAgencyId)
-        .limit(1);
-      if (existing.error) {
-        throw new AppError(existing.error.message || 'Supabase agency lookup failed.', 'SUPABASE_AGENCY_LOOKUP_FAILED', 502);
-      }
-      if (!existing.data || existing.data.length === 0) {
-        throw new NotFoundError('Agency', cloudAgencyId);
-      }
-
-      const { error: deleteError } = await mcClient
-        .from('agencies')
-        .delete()
+        .update({ archived_at: now, archived_by: archivedBy })
         .eq('id', cloudAgencyId);
-      if (deleteError) {
-        console.warn('[mother-company] Supabase agency delete failed:', deleteError.message);
-        throw new AppError('Failed to delete agency in Supabase.', 'SUPABASE_AGENCY_DELETE_FAILED', 502);
+      if (archiveError) {
+        if (isMissingArchivedAtColumn(archiveError)) {
+          throw new AppError(
+            'Archive operation not supported: the database schema is missing the archived_at/archived_by columns required for soft-delete. Apply Migration 114 to enable archiving.',
+            'ARCHIVE_COLUMNS_MISSING',
+            501
+          );
+        }
+        throw new AppError(archiveError.message || 'Supabase archive failed', 'SUPABASE_AGENCY_ARCHIVE_FAILED', 502);
       }
 
-      // RLS deny is SILENT in PostgREST (0 rows affected, no error). Verify the
-      // row is really gone; otherwise report an authorization failure instead of
-      // a false success.
-      const check = await mcClient
+      // Archive in local mirror (best-effort; columns may not exist yet).
+      const localByCode = service.findByCode(agency.agency_code);
+      const localId = localByCode ? localByCode.id : req.params.id;
+      if (hasLocalArchiveColumns(db)) {
+        archiveLocalAgency(db, localId, agency.agency_code, now, archivedBy);
+      }
+
+      res.json(successResponse({ archived: true, agency_id: cloudAgencyId, archived_at: now, archived_by: archivedBy }));
+    } catch (err) { next(err); }
+  });
+
+// ── Single Unarchive ──────────────────────────────────────────────────────────
+router.patch('/agencies/:id/unarchive',
+  requireMotherCompany(P.AGENCIES_EDIT),
+  async (req, res, next) => {
+    try {
+      const service = svc();
+      const mcClient = getMotherCompanyClient() || await new AgencyService(getConn())._userScopedClient();
+      const db = getConn();
+      const callerCompanyId = req.user.companyId;
+      const archivedBy = req.user.supabaseUserId || req.user.userId;
+
+      const cloudAgencyId = await resolveCloudAgencyId(mcClient, req.params.id);
+      const agency = await getAgencyAndEnforceProvider(mcClient, cloudAgencyId, callerCompanyId);
+
+      if (!agency.archived_at) {
+        throw new ValidationError('Agency is not archived.', { agency_code: agency.agency_code });
+      }
+
+      // Clear archive markers in Supabase — MUST fail clearly if archived_at/archived_by columns don't exist.
+      const { error: unarchiveError } = await mcClient
         .from('agencies')
-        .select('id')
-        .eq('id', cloudAgencyId)
-        .limit(1);
-      if (check.data && check.data.length > 0) {
-        throw new AuthorizationError(
-          'Agency deletion was not permitted by Supabase Row Level Security. ' +
-          'The agency still exists; no data was deleted. ' +
-          'A DELETE policy for the Mother Company administrator must be deployed (see migration 113 proposal).'
-        );
+        .update({ archived_at: null, archived_by: null })
+        .eq('id', cloudAgencyId);
+      if (unarchiveError) {
+        if (isMissingArchivedAtColumn(unarchiveError)) {
+          throw new AppError(
+            'Unarchive operation not supported: the database schema is missing the archived_at/archived_by columns required for soft-delete. Apply Migration 114 to enable archiving.',
+            'ARCHIVE_COLUMNS_MISSING',
+            501
+          );
+        }
+        throw new AppError(unarchiveError.message || 'Supabase unarchive failed', 'SUPABASE_AGENCY_UNARCHIVE_FAILED', 502);
       }
 
-      // 2. Also delete from local mirror
-      // Resolve local agency ID by agency_code
-      const supabaseAgency = await service.getByIdFromSupabase(cloudAgencyId);
-      let localId = req.params.id;
-      if (supabaseAgency && supabaseAgency.agency_code) {
-        const localByCode = service.findByCode(supabaseAgency.agency_code);
-        if (localByCode) localId = localByCode.id;
+      // Clear in local mirror.
+      const localByCode = service.findByCode(agency.agency_code);
+      const localId = localByCode ? localByCode.id : req.params.id;
+      if (hasLocalArchiveColumns(db)) {
+        unarchiveLocalAgency(db, localId, archivedBy);
       }
-      const { AgencyControlService } = require('../services/agencyControl.service');
-      await new AgencyControlService(getConn()).removeSubAgency(req.user.userId, localId);
-      res.json(successResponse({ deleted: true }));
-    } catch (err) {
-      next(err);
-    }
+
+      res.json(successResponse({ archived: false, agency_id: cloudAgencyId }));
+    } catch (err) { next(err); }
+  });
+
+// ── Bulk Archive ──────────────────────────────────────────────────────────────
+router.patch('/agencies/archive',
+  requireMotherCompany(P.AGENCIES_EDIT),
+  async (req, res, next) => {
+    try {
+      const service = svc();
+      const mcClient = getMotherCompanyClient() || await new AgencyService(getConn())._userScopedClient();
+      const db = getConn();
+      const callerCompanyId = req.user.companyId;
+      const archivedBy = req.user.supabaseUserId || req.user.userId;
+      const now = new Date().toISOString();
+
+      const { ids } = req.body || {};
+      if (!Array.isArray(ids) || ids.length === 0) {
+        throw new ValidationError('Request body must include a non-empty "ids" array.', { ids: 'required' });
+      }
+
+      const results = { archived: [], skipped: [], errors: [] };
+      for (const idOrCode of ids) {
+        try {
+          const cloudAgencyId = await resolveCloudAgencyId(mcClient, idOrCode);
+          const agency = await getAgencyAndEnforceProvider(mcClient, cloudAgencyId, callerCompanyId);
+
+          if (agency.archived_at) {
+            results.skipped.push({ id: idOrCode, reason: 'already_archived' });
+            continue;
+          }
+
+          const { error: archiveError } = await mcClient
+          .from('agencies')
+          .update({ archived_at: now, archived_by: archivedBy })
+          .eq('id', cloudAgencyId);
+        if (archiveError) {
+          if (isMissingArchivedAtColumn(archiveError)) {
+            throw new AppError(
+              'Archive operation not supported: the database schema is missing the archived_at/archived_by columns required for soft-delete. Apply Migration 114 to enable archiving.',
+              'ARCHIVE_COLUMNS_MISSING',
+              501
+            );
+          }
+          throw new AppError(archiveError.message || 'Supabase archive failed', 'SUPABASE_ARCHIVE_FAILED', 502);
+        }
+
+          const localByCode = service.findByCode(agency.agency_code);
+          const localId = localByCode ? localByCode.id : idOrCode;
+          if (hasLocalArchiveColumns(db)) {
+            archiveLocalAgency(db, localId, agency.agency_code, now, archivedBy);
+          }
+
+          results.archived.push({ id: idOrCode, agency_id: cloudAgencyId, agency_code: agency.agency_code });
+        } catch (e) {
+          results.errors.push({ id: idOrCode, message: e.message });
+        }
+      }
+
+      res.json(successResponse(results));
+    } catch (err) { next(err); }
   });
 
 // ── Audit history ────────────────────────────────────────────────────────────

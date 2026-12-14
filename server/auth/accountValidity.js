@@ -163,7 +163,7 @@ async function verifyAccountActive(deps) {
   // 6. NOT a Mother Company Admin — query profiles table for 3-level hierarchy users.
   let query;
   try {
-    query = client.from('profiles').select('user_id, is_active').eq('user_id', sub).limit(1);
+    query = client.from('profiles').select('user_id, is_active, agency_id').eq('user_id', sub).limit(1);
   } catch (e) {
     log.warn && log.warn('[account-validity] query build failed');
     return { ok: false, reason: 'DB_ERROR' };
@@ -187,6 +187,32 @@ async function verifyAccountActive(deps) {
   const row = Array.isArray(r.data) ? r.data[0] : r.data;
   if (!row) return { ok: false, reason: 'NO_PROFILE' };
   if (row.is_active === false || row.is_active === 0) return { ok: false, reason: 'INACTIVE' };
+
+  // Linked agency must be ACTIVE: suspending/terminating an agency must kill
+  // live sessions immediately, not just future logins. Fail-closed on any
+  // unreadable/missing agency row when the profile is agency-scoped.
+  if (row.agency_id) {
+    let aq;
+    try {
+      aq = client.from('agencies').select('status').eq('id', row.agency_id).limit(1);
+    } catch (e) {
+      log.warn && log.warn('[account-validity] agency query build failed');
+      return { ok: false, reason: 'DB_ERROR' };
+    }
+    const ares = await withTimeout(Promise.resolve(aq), timeoutMs, 'agency');
+    if (ares.__timeout) {
+      log.warn && log.warn('[account-validity] agency query timed out');
+      return { ok: false, reason: 'UNAVAILABLE' };
+    }
+    if (ares.error || !ares.value || ares.value.error) {
+      log.warn && log.warn('[account-validity] agency query failed');
+      return { ok: false, reason: 'DB_ERROR' };
+    }
+    const arow = Array.isArray(ares.value.data) ? ares.value.data[0] : ares.value.data;
+    if (!arow || String(arow.status || '').toUpperCase() !== 'ACTIVE') {
+      return { ok: false, reason: 'AGENCY_NOT_ACTIVE' };
+    }
+  }
 
   return { ok: true, userId: row.user_id || sub };
 }

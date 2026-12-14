@@ -52,6 +52,8 @@ const MOTHER_COMPANY_PERMISSIONS = Object.freeze({
   WALLETS_VIEW: 'mother_company.wallets.view',
   WALLETS_CREDIT: 'mother_company.wallets.credit',
   SUBSCRIPTIONS_MANAGE: 'mother_company.subscriptions.manage',
+  AGENCIES_SUBAGENCIES: 'mother_company.agencies.subagencies.create',
+  AGENCIES_CUSTOMERS: 'mother_company.agencies.customers.create',
 });
 
 const ALL_MOTHER_COMPANY_PERMISSIONS = Object.freeze(

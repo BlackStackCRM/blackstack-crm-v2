@@ -8,7 +8,9 @@ const { snakeToCamel } = require('../utils/caseConverter');
 const { readWalletScope } = require('../auth/cloudWalletScope');
 
 const router = express.Router();
-router.use(authMiddleware);
+router.use((req, res, next) => {
+  Promise.resolve(authMiddleware(req, res, next)).catch(next);
+});
 // Phase 1N-A: attach the Supabase-backed wallet scope for non-platform accounts.
 // Mother Company / platform keeps claim-based role checks (no scope required) and
 // fails closed for wallet listing until migration 108 is deployed.

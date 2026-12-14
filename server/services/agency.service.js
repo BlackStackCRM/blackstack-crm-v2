@@ -35,6 +35,20 @@ const AGENCY_STATUS = Object.freeze({
 });
 
 /**
+ * PostgREST versions report a missing column either as PostgreSQL's
+ * undefined_column (42703) or as a schema-cache lookup failure (PGRST204).
+ * Only treat it as the compatibility case when the error names the column we
+ * are checking, so unrelated query failures still surface to the caller.
+ */
+function isMissingArchivedAtColumn(error) {
+  if (!error) return false;
+  const message = String(error.message || error);
+  if (!/\barchived_at\b/i.test(message)) return false;
+  return String(error.code || '') === '42703'
+    || /(?:does not exist|not found|unknown column|schema cache)/i.test(message);
+}
+
+/**
  * Allowed status transitions.
  *
  * TERMINATED is absorbing: a terminated agency cannot be revived. That is a
@@ -53,6 +67,7 @@ const AGENCY_CODE_RE = /^[A-Z0-9][A-Z0-9_-]{2,31}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /** Fields a client is allowed to write. Anything else is ignored, not mass-assigned. */
+// eslint-disable-next-line no-unused-vars
 const WRITABLE_FIELDS = Object.freeze([
   'name', 'legal_name', 'contact_name', 'contact_email', 'contact_phone',
   'address', 'city', 'state', 'country', 'pincode', 'notes',
@@ -274,10 +289,10 @@ class AgencyService {
   /**
    * Supabase client scoped to the CALLER's user JWT when a request-scoped
    * access token is available, so RLS resolves auth.uid() to the real user.
-   * Falls back to the default client (RLS-restricted) when no token exists.
+   * Returns null when no authenticated user token is available (fail-closed).
    */
   async _userScopedClient() {
-    const { getSupabaseClient, getSupabaseUrl, getAnonKey } = require('../config/supabase');
+    const { getSupabaseUrl, getAnonKey } = require('../config/supabase');
     try {
       const { getUserAccessToken } = require('../auth/userTokenProvider');
       const token = await getUserAccessToken();
@@ -288,8 +303,22 @@ class AgencyService {
           global: { headers: { Authorization: `Bearer ${token}` } },
         });
       }
-    } catch { /* fall back to the default client */ }
-    return getSupabaseClient();
+    } catch { /* no token available */ }
+    return null;
+  }
+
+  /**
+   * Get a Supabase client for Mother Company operations that require
+   * authenticated RLS context. Uses the user's JWT if available, otherwise
+   * throws an AuthorizationError. Never falls back to an unauthenticated anon client.
+   */
+  async _authenticatedClient() {
+    const client = await this._userScopedClient();
+    if (!client) {
+      const { AuthorizationError } = require('../utils/errors');
+      throw new AuthorizationError('Authentication required: no valid user session for Supabase RLS context.');
+    }
+    return client;
   }
 
   /**
@@ -301,10 +330,10 @@ class AgencyService {
     return getServiceRoleClient();
   }
 
-  async listFromSupabase({ providerCompanyId, search, status, isActive, limit = 50, offset = 0, client } = {}) {
+  async listFromSupabase({ providerCompanyId, search, status, isActive, limit = 50, offset = 0, client, includeArchived = false } = {}) {
     const { isConfigured } = require('../config/supabase');
     if (!isConfigured()) {
-      throw new Error('Supabase not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing).');
+      throw new AppError('Supabase not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing).', 'SUPABASE_NOT_CONFIGURED', 503);
     }
     const supabaseClient = client || await this._userScopedClient();
 
@@ -316,12 +345,16 @@ class AgencyService {
     const cloudProviderCompanyId = providerCompanyId;
 
     // Build the count query — must apply the same base filter as the data query.
+    // Use GET with limit(0), not HEAD: PostgREST omits the error body from a
+    // failing HEAD response, so Supabase-js receives an empty message and
+    // cannot identify an undefined archived_at column to trigger the fallback.
     // NOTE: build from supabaseClient (never the raw `client` argument — it may
     // be null on desktop builds, which threw TypeError → HTTP 500 listing error).
     let countQ = supabaseClient
       .from('agencies')
-      .select('id', { count: 'exact', head: true })
-      .eq('provider_company_id', cloudProviderCompanyId);
+      .select('id', { count: 'exact' })
+      .eq('provider_company_id', cloudProviderCompanyId)
+      .limit(0);
 
     // Build the data query.
     let q = supabaseClient
@@ -331,6 +364,11 @@ class AgencyService {
       .order('created_at', { ascending: false })
       .order('id', { ascending: false })
       .range(off, off + lim - 1);
+
+    // Exclude archived agencies by default (Migration 114 soft-delete model).
+    // archived_at may not exist yet (Migration 114 not applied) — if so, the
+    // filter is silently dropped and all agencies are returned.
+    const excludeArchived = !includeArchived;
 
     // Apply optional filters to both queries.
     if (search) {
@@ -348,15 +386,56 @@ class AgencyService {
       q = q.eq('is_active', boolVal ? 1 : 0);
     }
 
+    // Exclude archived agencies by default (Migration 114 soft-delete model).
+    if (excludeArchived) {
+      countQ = countQ.is('archived_at', null);
+      q = q.is('archived_at', null);
+    }
+
     const countRes = await countQ;
     if (countRes.error) {
-      throw new Error(countRes.error.message || 'Supabase count query failed');
+      // Retry without archived filter if column doesn't exist (Migration 114 not applied).
+      if (excludeArchived && isMissingArchivedAtColumn(countRes.error)) {
+        countQ = supabaseClient
+          .from('agencies')
+          .select('id', { count: 'exact' })
+          .eq('provider_company_id', cloudProviderCompanyId)
+          .limit(0);
+        const countRes2 = await countQ;
+        if (countRes2.error) throw new AppError(countRes2.error.message || 'Supabase count query failed', 'SUPABASE_COUNT_QUERY_FAILED', 502);
+        const total = countRes2.count || 0;
+        // Rebuild the data query without the archived filter as well.
+        q = supabaseClient
+          .from('agencies')
+          .select('id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at')
+          .eq('provider_company_id', cloudProviderCompanyId)
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(off, off + lim - 1);
+        const { data, error } = await q;
+        if (error) throw new AppError(error.message || 'Supabase agencies query failed', 'SUPABASE_AGENCIES_QUERY_FAILED', 502);
+        return { total, agencies: data || [] };
+      }
+      throw new AppError(countRes.error.message || 'Supabase count query failed', 'SUPABASE_COUNT_QUERY_FAILED', 502);
     }
     const total = countRes.count || 0;
 
     const { data, error } = await q;
     if (error) {
-      throw new Error(error.message || 'Supabase agencies query failed');
+      // Retry without archived filter if column doesn't exist.
+      if (excludeArchived && isMissingArchivedAtColumn(error)) {
+        q = supabaseClient
+          .from('agencies')
+          .select('id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at')
+          .eq('provider_company_id', cloudProviderCompanyId)
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(off, off + lim - 1);
+        const { data: data2, error: error2 } = await q;
+        if (error2) throw new AppError(error2.message || 'Supabase agencies query failed', 'SUPABASE_AGENCIES_QUERY_FAILED', 502);
+        return { total, agencies: data2 || [] };
+      }
+      throw new AppError(error.message || 'Supabase agencies query failed', 'SUPABASE_AGENCIES_QUERY_FAILED', 502);
     }
 
     return { total, agencies: data || [] };
@@ -369,9 +448,9 @@ class AgencyService {
   async getByIdFromSupabase(id, client) {
     const { isConfigured, getSupabaseClient } = require('../config/supabase');
     if (!isConfigured()) {
-      throw new Error('Supabase not configured');
+      throw new AppError('Supabase not configured', 'SUPABASE_NOT_CONFIGURED', 503);
     }
-    const supabaseClient = client || getSupabaseClient();
+    const supabaseClient = client || (await this._userScopedClient()) || getSupabaseClient();
     let { data, error } = await supabaseClient
       .from('agencies')
       .select('id, company_id, provider_company_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, address, city, state, country, pincode, status, is_active, activated_at, suspended_at, created_at, updated_at')
@@ -385,7 +464,7 @@ class AgencyService {
         .eq('agency_code', id)
         .limit(1);
       if (byCode.error) {
-        throw new Error(byCode.error.message || 'Supabase agency lookup failed');
+        throw new AppError(byCode.error.message || 'Supabase agency lookup failed', 'SUPABASE_AGENCY_LOOKUP_FAILED', 502);
       }
       if (byCode.data && byCode.data[0]) {
         return byCode.data[0];
@@ -424,7 +503,7 @@ class AgencyService {
   async listAdministratorsFromSupabase(cloudAgencyId, client) {
     const { isConfigured } = require('../config/supabase');
     if (!isConfigured()) {
-      throw new Error('Supabase not configured');
+      throw new AppError('Supabase not configured', 'SUPABASE_NOT_CONFIGURED', 503);
     }
     const supabaseClient = client || await this._userScopedClient();
     // agency_administrators has: id, agency_id, company_id, user_id, role_code, assigned_by, assigned_at, revoked_at, revoked_by, status
@@ -435,7 +514,7 @@ class AgencyService {
       .eq('agency_id', cloudAgencyId)
       .order('assigned_at', { ascending: false });
     if (error) {
-      throw new Error(error.message || 'Supabase administrators query failed');
+      throw new AppError(error.message || 'Supabase administrators query failed', 'SUPABASE_ADMINISTRATORS_QUERY_FAILED', 502);
     }
     
     // Enrich with profiles and supabase_users
@@ -489,7 +568,7 @@ class AgencyService {
   async statusHistoryFromSupabase(cloudAgencyId, client) {
     const { isConfigured } = require('../config/supabase');
     if (!isConfigured()) {
-      throw new Error('Supabase not configured');
+      throw new AppError('Supabase not configured', 'SUPABASE_NOT_CONFIGURED', 503);
     }
     const supabaseClient = client || await this._userScopedClient();
     const { data, error } = await supabaseClient
@@ -498,7 +577,7 @@ class AgencyService {
       .eq('agency_id', cloudAgencyId)
       .order('changed_at', { ascending: false });
     if (error) {
-      throw new Error(error.message || 'Supabase status history query failed');
+      throw new AppError(error.message || 'Supabase status history query failed', 'SUPABASE_STATUS_HISTORY_QUERY_FAILED', 502);
     }
     // Map columns to expected names for compatibility
     return (data || []).map(row => ({
@@ -550,34 +629,34 @@ class AgencyService {
 * or a query fails, so the caller can fall back to local stats instead of
     * reporting fabricated zeros.
     */
-   async statsFromSupabase(providerCompanyId, client) {
-     const { isConfigured } = require('../config/supabase');
-     if (!isConfigured()) {
-       throw new Error('Supabase not configured (SUPABASE_URL / SUPABASE_ANON_KEY missing).');
-     }
-     // provider_company_id in Supabase is stored as the local company slug (e.g. 'default'),
-     // not as a UUID. Use it directly without localIdToCloudUuid mapping.
-     const cloudProviderCompanyId = providerCompanyId;
-     const supabaseClient = client || await this._userScopedClient();
+    async statsFromSupabase(providerCompanyId, client) {
+      const { isConfigured } = require('../config/supabase');
+      if (!isConfigured()) {
+        throw new AppError('Supabase not configured (SUPABASE_URL / SUPABASE_ANON_KEY missing).', 'SUPABASE_NOT_CONFIGURED', 503);
+      }
+      // provider_company_id in Supabase is stored as the local company slug (e.g. 'default'),
+      // not as a UUID. Use it directly without localIdToCloudUuid mapping.
+      const cloudProviderCompanyId = providerCompanyId;
+      const supabaseClient = client || await this._userScopedClient();
 
-     const { data, error } = await supabaseClient
-       .from('agencies')
-       .select('status')
-       .eq('provider_company_id', cloudProviderCompanyId);
-     if (error) throw new Error(error.message || 'Supabase stats query failed');
+      const { data, error } = await supabaseClient
+        .from('agencies')
+        .select('status')
+        .eq('provider_company_id', cloudProviderCompanyId);
+      if (error) throw new AppError(error.message || 'Supabase stats query failed', 'SUPABASE_STATS_QUERY_FAILED', 502);
 
-     const counts = { PENDING: 0, ACTIVE: 0, SUSPENDED: 0, TERMINATED: 0 };
-     for (const r of (data || [])) {
-       if (counts[r.status] !== undefined) counts[r.status] += 1;
-     }
-     const total = Object.values(counts).reduce((a, b) => a + b, 0);
+      const counts = { PENDING: 0, ACTIVE: 0, SUSPENDED: 0, TERMINATED: 0 };
+      for (const r of (data || [])) {
+        if (counts[r.status] !== undefined) counts[r.status] += 1;
+      }
+      const total = Object.values(counts).reduce((a, b) => a + b, 0);
 
-     const { count, error: adminErr } = await supabaseClient
-       .from('agency_administrators')
-       .select('id, agencies!inner(provider_company_id)', { count: 'exact', head: true })
-       .eq('status', 'ACTIVE')
-       .eq('agencies.provider_company_id', cloudProviderCompanyId);
-     if (adminErr) throw new Error(adminErr.message || 'Supabase admin stats query failed');
+      const { count, error: adminErr } = await supabaseClient
+        .from('agency_administrators')
+        .select('id, agencies!inner(provider_company_id)', { count: 'exact', head: true })
+        .eq('status', 'ACTIVE')
+        .eq('agencies.provider_company_id', cloudProviderCompanyId);
+      if (adminErr) throw new AppError(adminErr.message || 'Supabase admin stats query failed', 'SUPABASE_ADMIN_STATS_QUERY_FAILED', 502);
 
     return {
       totalAgencies: total,
@@ -723,7 +802,7 @@ class AgencyService {
    * This is the Supabase-authoritative replacement for createAgency().
    * If Supabase creation fails, the error is propagated — no local record is created.
    */
-  async createAgencySupabaseFirst({ payload, actor, providerCompanyId, req }) {
+  async createAgencySupabaseFirst({ payload, actor, providerCompanyId, req, client } = {}) {
     const clean = AgencyService.validateAgencyInput(payload);
     const code = payload.agency_code ? AgencyService.validateAgencyCode(payload.agency_code) : null;
 
@@ -731,13 +810,13 @@ class AgencyService {
     if (code) {
       const { isConfigured, getSupabaseClient } = require('../config/supabase');
       if (isConfigured()) {
-        const client = getSupabaseClient();
-        const { data, error } = await client
+        const sb = client || (await this._userScopedClient()) || getSupabaseClient();
+        const { data, error } = await sb
           .from('agencies')
           .select('id')
           .eq('agency_code', code)
           .limit(1);
-        if (error) throw new Error(error.message || 'Supabase duplicate check failed');
+        if (error) throw new AppError(error.message || 'Supabase duplicate check failed', 'SUPABASE_DUPLICATE_CHECK_FAILED', 502);
         if (data && data.length > 0) {
           throw new ValidationError('Agency validation failed.', {
             agency_code: `Agency code "${code}" is already in use.`,
@@ -753,18 +832,16 @@ class AgencyService {
     const agencyCompanyId = `company_${agencyId}`;
     const cloudCompanyId = localIdToCloudUuid(agencyCompanyId);
     const finalCode = code || `AGY-${agencyId.slice(-8).toUpperCase()}`;
-    const cloudProviderCompanyId = /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(String(providerCompanyId || ''))
-      ? providerCompanyId
-      : localIdToCloudUuid(providerCompanyId);
+    const cloudProviderCompanyId = providerCompanyId;
 
     const now = new Date().toISOString();
 
-    // 1. Create agency in Supabase (authoritative)
-    const { isConfigured, getSupabaseClient } = require('../config/supabase');
+    // 1. Create agency in Supabase (authoritative) — MUST use authenticated client for RLS
+    const { isConfigured } = require('../config/supabase');
     if (!isConfigured()) {
-      throw new Error('Supabase not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing).');
+      throw new AppError('Supabase not configured (SUPABASE_URL / SUPABASE_ANON_KEY missing).', 'SUPABASE_NOT_CONFIGURED', 503);
     }
-    const client = getSupabaseClient();
+    const supabaseClient = client || await this._authenticatedClient();
 
     const agencyPayload = {
       id: cloudAgencyId,
@@ -787,12 +864,6 @@ class AgencyService {
       updated_at: now,
     };
 
-    const { error: agencyError } = await client.from('agencies').insert([agencyPayload]);
-    if (agencyError) {
-      throw new Error(agencyError.message || 'Supabase agency creation failed');
-    }
-
-    // 2. Create company record in Supabase (agency's own tenant)
     const companyPayload = {
       id: cloudCompanyId,
       name: clean.name,
@@ -800,11 +871,15 @@ class AgencyService {
       created_at: now,
       updated_at: now,
     };
-    const { error: companyError } = await client.from('companies').insert([companyPayload]);
+    const { error: companyError } = await supabaseClient.from('companies').insert([companyPayload]);
     if (companyError) {
-      // Rollback agency
-      await client.from('agencies').delete().eq('id', cloudAgencyId);
-      throw new Error(companyError.message || 'Supabase company creation failed');
+      throw new AppError(companyError.message || 'Supabase company creation failed', 'SUPABASE_COMPANY_CREATE_FAILED', 502);
+    }
+
+    const { error: agencyError } = await supabaseClient.from('agencies').insert([agencyPayload]);
+    if (agencyError) {
+      await supabaseClient.from('companies').delete().eq('id', cloudCompanyId);
+      throw new AppError(agencyError.message || 'Supabase agency creation failed', 'SUPABASE_AGENCY_CREATE_FAILED', 502);
     }
 
     // 3. Create local mirror (operational only)
@@ -880,44 +955,473 @@ class AgencyService {
   }
 
   /**
+   * Create a sub-agency under a distribution agency in Supabase FIRST,
+   * then create local mirror. The sub-agency inherits the parent's
+   * provider_company_id. Agency code is auto-generated as SUB-<uuid-prefix>.
+   * A sub-agency cannot itself be a parent.
+   */
+  async createSubAgencySupabaseFirst({ parentId, payload, actor, providerCompanyId, req, client } = {}) {
+    const { isConfigured } = require('../config/supabase');
+    if (!isConfigured()) {
+      throw new AppError('Supabase not configured (SUPABASE_URL / SUPABASE_ANON_KEY missing).', 'SUPABASE_NOT_CONFIGURED', 503);
+    }
+    const supabaseClient = client || await this._authenticatedClient();
+
+    // Validate name
+    const name = String((payload && payload.name) || '').trim();
+    if (!name) {
+      throw new ValidationError('Sub-agency name is required.');
+    }
+    if (name.length > 200) {
+      throw new ValidationError('Sub-agency name must be 200 characters or fewer.');
+    }
+
+    // Resolve parent to cloud UUID
+    let cloudParentId = parentId;
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!uuidRe.test(parentId)) {
+      const { data, error } = await supabaseClient
+        .from('agencies')
+        .select('id, agency_code, provider_company_id')
+        .eq('agency_code', parentId)
+        .limit(1);
+      if (error) throw new AppError(error.message || 'Supabase parent lookup failed', 'SUPABASE_PARENT_LOOKUP_FAILED', 502);
+      if (!data || !data[0]) throw new NotFoundError('Parent agency', parentId);
+      cloudParentId = data[0].id;
+    }
+
+    // Fetch parent to verify it exists and is not itself a sub-agency
+    const { data: parent, error: parentErr } = await supabaseClient
+      .from('agencies')
+      .select('id, agency_code, provider_company_id, name')
+      .eq('id', cloudParentId)
+      .limit(1);
+    if (parentErr) throw new AppError(parentErr.message || 'Supabase parent fetch failed', 'SUPABASE_PARENT_FETCH_FAILED', 502);
+    if (!parent || !parent[0]) throw new NotFoundError('Parent agency', cloudParentId);
+    const parentRow = parent[0];
+    if (String(parentRow.agency_code || '').startsWith('SUB-')) {
+      throw new ValidationError('A sub-agency cannot be a parent agency.');
+    }
+    if (String(parentRow.status || '').toUpperCase() !== 'ACTIVE') {
+      throw new ValidationError('Parent agency must be active to create a sub-agency.');
+    }
+    if (String(parentRow.provider_company_id || '') !== String(providerCompanyId || '')) {
+      throw new ValidationError('Cross-provider creation not allowed: parent agency belongs to a different provider company.');
+    }
+
+    // Generate deterministic IDs
+    const { localIdToCloudUuid } = require('./supabase.service');
+    const subAgencyId = generateId('agy');
+    const cloudSubAgencyId = localIdToCloudUuid(subAgencyId);
+    const subAgencyCompanyId = `company_${subAgencyId}`;
+    const cloudCompanyId = localIdToCloudUuid(subAgencyCompanyId);
+    const subAgencyCode = `SUB-${subAgencyId.slice(-8).toUpperCase()}`;
+    const now = new Date().toISOString();
+
+    // 1. Create company record in Supabase (sub-agency's own tenant)
+    const companyPayload = {
+      id: cloudCompanyId,
+      name,
+      status: 'ACTIVE',
+      created_at: now,
+      updated_at: now,
+    };
+    const { error: companyError } = await supabaseClient.from('companies').insert([companyPayload]);
+    if (companyError) {
+      throw new AppError(companyError.message || 'Supabase company creation failed', 'SUPABASE_COMPANY_CREATE_FAILED', 502);
+    }
+
+    // 2. Create sub-agency in Supabase (inherits parent's provider)
+    const agencyPayload = {
+      id: cloudSubAgencyId,
+      company_id: cloudCompanyId,
+      provider_company_id: parentRow.provider_company_id,
+      agency_code: subAgencyCode,
+      name,
+      legal_name: payload.legal_name ? String(payload.legal_name).trim() : null,
+      contact_name: payload.contact_name ? String(payload.contact_name).trim() : null,
+      contact_email: payload.contact_email ? String(payload.contact_email).trim() : null,
+      contact_phone: payload.contact_phone ? String(payload.contact_phone).trim() : null,
+      address: payload.address ? String(payload.address).trim() : null,
+      city: payload.city ? String(payload.city).trim() : null,
+      state: payload.state ? String(payload.state).trim() : null,
+      country: payload.country ? String(payload.country).trim() : 'India',
+      pincode: payload.pincode ? String(payload.pincode).trim() : null,
+      status: AGENCY_STATUS.PENDING,
+      is_active: 0,
+      created_at: now,
+      updated_at: now,
+      created_by: actor ? actor.id : null,
+    };
+    const { error: agencyError } = await supabaseClient.from('agencies').insert([agencyPayload]);
+    if (agencyError) {
+      // Rollback company
+      await supabaseClient.from('companies').delete().eq('id', cloudCompanyId);
+      throw new AppError(agencyError.message || 'Supabase sub-agency creation failed', 'SUPABASE_SUBAGENCY_CREATE_FAILED', 502);
+    }
+
+    // 3. Create parent relationship
+    const { error: relError } = await supabaseClient
+      .from('agency_parent_relationships')
+      .insert([{ child_agency_id: cloudSubAgencyId, parent_agency_id: cloudParentId, created_by: actor ? actor.id : null }]);
+    if (relError) {
+      // Rollback agency + company
+      await supabaseClient.from('agencies').delete().eq('id', cloudSubAgencyId);
+      await supabaseClient.from('companies').delete().eq('id', cloudCompanyId);
+      throw new AppError(relError.message || 'Supabase parent relationship creation failed', 'SUPABASE_PARENT_REL_FAILED', 502);
+    }
+
+    // 4. Insert status history in Supabase
+    const historyId = localIdToCloudUuid(generateId('ash'));
+    const { error: historyError } = await supabaseClient
+      .from('agency_status_history')
+      .insert([{ id: historyId, agency_id: cloudSubAgencyId, from_status: null, to_status: AGENCY_STATUS.PENDING, reason: 'Sub-agency created', changed_by: actor ? actor.id : null, changed_at: now }]);
+    if (historyError) {
+      console.warn('[sub-agency] Supabase status history insert failed:', historyError.message);
+    }
+
+    // 5. Create local mirror (operational only)
+    const localSubAgency = this.db.transaction(() => {
+      this.db.run(
+        'INSERT INTO companies (id, name, status) VALUES (?,?,?)',
+        [subAgencyCompanyId, name, 'ACTIVE'],
+      );
+      this.db.run(
+        `INSERT INTO agencies (id, company_id, provider_company_id, agency_code, name, legal_name,
+                              contact_name, contact_email, contact_phone, address, city, state,
+                              country, pincode, status, is_active, created_by)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        [
+          subAgencyId, subAgencyCompanyId, providerCompanyId, subAgencyCode, name,
+          payload.legal_name ? String(payload.legal_name).trim() : null,
+          payload.contact_name ? String(payload.contact_name).trim() : null,
+          payload.contact_email ? String(payload.contact_email).trim() : null,
+          payload.contact_phone ? String(payload.contact_phone).trim() : null,
+          payload.address ? String(payload.address).trim() : null,
+          payload.city ? String(payload.city).trim() : null,
+          payload.state ? String(payload.state).trim() : null,
+          payload.country ? String(payload.country).trim() : 'India',
+          payload.pincode ? String(payload.pincode).trim() : null,
+          AGENCY_STATUS.PENDING, 0, actor ? actor.id : null,
+        ],
+      );
+      this.recordStatusChange(subAgencyId, null, AGENCY_STATUS.PENDING, 'Sub-agency created', actor ? actor.id : null);
+      try {
+        const plan = this.db.get("SELECT id, name FROM subscription_plans ORDER BY rowid LIMIT 1");
+        const trialDays = 14;
+        const startsAt = now;
+        const expiresAt = new Date(Date.now() + trialDays * 24 * 60 * 60 * 1000).toISOString();
+        this.db.run(
+          `INSERT INTO subscribers (id, company_id, account_type, plan_id, plan_name, amount_minor,
+           duration_days, starts_at, expires_at, status, payment_status, auto_renew, assigned_by, end_date)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [generateId('sub'), subAgencyCompanyId, 'agency', plan ? plan.id : null, plan ? plan.name : 'Trial', 0,
+           trialDays, startsAt, expiresAt, 'ACTIVE', 'PAID', 0, actor ? actor.id : null, expiresAt.slice(0, 10) + 'T23:59:59.999Z'],
+        );
+      } catch (trialErr) {
+        console.warn('[sub-agency] trial subscription seed failed:', trialErr.message);
+      }
+      this.audit({
+        actorId: actor ? actor.id : null,
+        companyId: providerCompanyId,
+        action: 'SUBAGENCY_CREATED',
+        entityType: 'AGENCY',
+        entityId: subAgencyId,
+        newValues: { agency_code: subAgencyCode, name, parent_id: parentId, status: AGENCY_STATUS.PENDING },
+        req,
+      });
+      return this.findById(subAgencyId);
+    })();
+
+    return localSubAgency;
+  }
+
+  /**
+   * Create a customer/tenant under an agency in Supabase FIRST, then create
+   * local mirror. The customer is a company row + customer_tenant_agencies
+   * mapping row.
+   */
+  /**
+   * Create a customer/tenant in Supabase FIRST, then create local mirror.
+   * Supports three parent types:
+   *   - mother_company: customer directly under the MC provider (no agency)
+   *   - distribution_agency: customer linked to a Distribution Agency
+   *   - sub_agency: customer linked to a Sub-Agency AND its owning Distribution Agency
+   *
+   * When parentType is 'sub_agency', the Sub-Agency's owning Distribution Agency
+   * is resolved via agency_parent_relationships and the customer is associated
+   * with both. Both relationships must belong to the same provider.
+   */
+  async createCustomerTenantSupabaseFirst({ agencyId, parentType = 'distribution_agency', payload, actor, providerCompanyId, req, client } = {}) {
+    const { isConfigured } = require('../config/supabase');
+    if (!isConfigured()) {
+      throw new AppError('Supabase not configured (SUPABASE_URL / SUPABASE_ANON_KEY missing).', 'SUPABASE_NOT_CONFIGURED', 503);
+    }
+    const supabaseClient = client || await this._authenticatedClient();
+
+    const name = String((payload && payload.name) || '').trim();
+    if (!name) {
+      throw new ValidationError('Customer name is required.');
+    }
+    if (name.length > 200) {
+      throw new ValidationError('Customer name must be 200 characters or fewer.');
+    }
+
+    // ── Determine parent type and resolve agency relationships ───────────────
+    let cloudAgencyId = null;          // The direct parent agency (null for MC level)
+    let distributionAgencyId = null;   // The owning Distribution Agency (for sub_agency parent)
+    let effectiveProviderCompanyId = providerCompanyId;
+
+    if (parentType === 'mother_company') {
+      // Customer directly under Mother Company — no agency relationship.
+      cloudAgencyId = null;
+      distributionAgencyId = null;
+    } else if (parentType === 'distribution_agency') {
+      if (!agencyId) {
+        throw new ValidationError('Distribution Agency is required.');
+      }
+      // Resolve agency to cloud UUID
+      const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      if (!uuidRe.test(agencyId)) {
+        const { data, error } = await supabaseClient
+          .from('agencies')
+          .select('id, agency_code, provider_company_id, status')
+          .eq('agency_code', agencyId)
+          .limit(1);
+        if (error) throw new AppError(error.message || 'Supabase agency lookup failed', 'SUPABASE_AGENCY_LOOKUP_FAILED', 502);
+        if (!data || !data[0]) throw new NotFoundError('Agency', agencyId);
+        cloudAgencyId = data[0].id;
+      } else {
+        const { data, error } = await supabaseClient
+          .from('agencies')
+          .select('id, agency_code, provider_company_id, status')
+          .eq('id', agencyId)
+          .limit(1);
+        if (error) throw new AppError(error.message || 'Supabase agency fetch failed', 'SUPABASE_AGENCY_FETCH_FAILED', 502);
+        if (!data || !data[0]) throw new NotFoundError('Agency', agencyId);
+        cloudAgencyId = data[0].id;
+      }
+      const agencyRow = (await supabaseClient
+        .from('agencies')
+        .select('id, provider_company_id')
+        .eq('id', cloudAgencyId)
+        .limit(1)).data;
+      if (!agencyRow || !agencyRow[0]) throw new NotFoundError('Agency', cloudAgencyId);
+      distributionAgencyId = cloudAgencyId; // The DA IS its own owning DA
+      effectiveProviderCompanyId = agencyRow[0].provider_company_id;
+      if (String(effectiveProviderCompanyId || '') !== String(providerCompanyId || '')) {
+        throw new ValidationError('Cross-provider creation not allowed: agency belongs to a different provider company.');
+      }
+    } else if (parentType === 'sub_agency') {
+      if (!agencyId) {
+        throw new ValidationError('Sub-Agency is required.');
+      }
+      // Resolve sub-agency to cloud UUID
+      const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      let subAgencyLookup;
+      if (!uuidRe.test(agencyId)) {
+        subAgencyLookup = await supabaseClient
+          .from('agencies')
+          .select('id, agency_code, provider_company_id, status')
+          .eq('agency_code', agencyId)
+          .limit(1);
+      } else {
+        subAgencyLookup = await supabaseClient
+          .from('agencies')
+          .select('id, agency_code, provider_company_id, status')
+          .eq('id', agencyId)
+          .limit(1);
+      }
+      if (subAgencyLookup.error) throw new AppError(subAgencyLookup.error.message || 'Supabase sub-agency lookup failed', 'SUPABASE_SUBAGENCY_LOOKUP_FAILED', 502);
+      if (!subAgencyLookup.data || !subAgencyLookup.data[0]) throw new NotFoundError('Sub-Agency', agencyId);
+      cloudAgencyId = subAgencyLookup.data[0].id;
+
+      // Verify it IS a sub-agency (code starts with SUB-)
+      if (!String(subAgencyLookup.data[0].agency_code || '').startsWith('SUB-')) {
+        throw new ValidationError('Selected agency is not a sub-agency.');
+      }
+
+      // Resolve the owning Distribution Agency via agency_parent_relationships
+      const { data: parentRel, error: relError } = await supabaseClient
+        .from('agency_parent_relationships')
+        .select('parent_agency_id')
+        .eq('child_agency_id', cloudAgencyId)
+        .limit(1);
+      if (relError) throw new AppError(relError.message || 'Supabase parent relationship lookup failed', 'SUPABASE_PARENT_REL_LOOKUP_FAILED', 502);
+      if (!parentRel || !parentRel[0]) {
+        throw new NotFoundError('Parent distribution agency', cloudAgencyId);
+      }
+      distributionAgencyId = parentRel[0].parent_agency_id;
+
+      // Verify the owning DA exists and belongs to the same provider
+      const { data: daRow, error: daErr } = await supabaseClient
+        .from('agencies')
+        .select('id, provider_company_id, agency_code')
+        .eq('id', distributionAgencyId)
+        .limit(1);
+      if (daErr) throw new AppError(daErr.message || 'Supabase distribution agency fetch failed', 'SUPABASE_DA_FETCH_FAILED', 502);
+      if (!daRow || !daRow[0]) throw new NotFoundError('Distribution Agency', distributionAgencyId);
+
+      // Cross-provider validation: sub-agency and its owning DA must share a provider
+      if (daRow[0].provider_company_id !== subAgencyLookup.data[0].provider_company_id) {
+        throw new ValidationError('Cross-provider assignment: sub-agency and its owning distribution agency belong to different providers.');
+      }
+      effectiveProviderCompanyId = daRow[0].provider_company_id;
+
+      // Also verify the sub-agency's provider matches the caller's provider
+      if (subAgencyLookup.data[0].provider_company_id !== providerCompanyId) {
+        throw new ValidationError('Cross-provider creation not allowed.');
+      }
+    } else {
+      throw new ValidationError('Invalid parent type: ' + parentType);
+    }
+
+    const now = new Date().toISOString();
+    const customerCompanyId = `cmp_${generateId('cmp').slice(-12)}`;
+    const cloudCustomerCompanyId = customerCompanyId.replace(/-/g, '');
+
+    // ── 1. Create company record in Supabase (customer's own tenant) ─────────
+    const companyPayload = {
+      id: cloudCustomerCompanyId,
+      name,
+      status: 'ACTIVE',
+      created_at: now,
+      updated_at: now,
+    };
+    const { error: companyError } = await supabaseClient.from('companies').insert([companyPayload]);
+    if (companyError) {
+      throw new AppError(companyError.message || 'Supabase company creation failed', 'SUPABASE_COMPANY_CREATE_FAILED', 502);
+    }
+
+    // ── 2. Create customer_tenant_agencies mapping(s) in Supabase ────────────
+    const ctaRows = [];
+    if (parentType === 'mother_company') {
+      // Single row with no agency_id (customer directly under MC provider)
+      ctaRows.push({
+        company_id: cloudCustomerCompanyId,
+        agency_id: null,
+        provider_company_id: effectiveProviderCompanyId,
+        assigned_by: actor ? actor.id : null,
+        assigned_at: now,
+      });
+    } else if (parentType === 'distribution_agency') {
+      // Single row linking to the Distribution Agency
+      ctaRows.push({
+        company_id: cloudCustomerCompanyId,
+        agency_id: cloudAgencyId,
+        provider_company_id: effectiveProviderCompanyId,
+        assigned_by: actor ? actor.id : null,
+        assigned_at: now,
+      });
+    } else if (parentType === 'sub_agency') {
+      // TWO rows: one to the Sub-Agency, one to its owning Distribution Agency
+      ctaRows.push(
+        {
+          company_id: cloudCustomerCompanyId,
+          agency_id: cloudAgencyId,
+          provider_company_id: effectiveProviderCompanyId,
+          assigned_by: actor ? actor.id : null,
+          assigned_at: now,
+        },
+        {
+          company_id: cloudCustomerCompanyId,
+          agency_id: distributionAgencyId,
+          provider_company_id: effectiveProviderCompanyId,
+          assigned_by: actor ? actor.id : null,
+          assigned_at: now,
+        }
+      );
+    }
+
+    const { error: ctaError } = await supabaseClient.from('customer_tenant_agencies').insert(ctaRows);
+    if (ctaError) {
+      await supabaseClient.from('companies').delete().eq('id', cloudCustomerCompanyId);
+      throw new AppError(ctaError.message || 'Supabase customer tenant mapping failed', 'SUPABASE_CTA_CREATE_FAILED', 502);
+    }
+
+    // ── 3. Insert customer_tenant_agency_history in Supabase ─────────────────
+    const historyId = generateId('ctah');
+    const { error: histError } = await supabaseClient
+      .from('customer_tenant_agency_history')
+      .insert([{ id: historyId, company_id: cloudCustomerCompanyId, old_agency_id: null, new_agency_id: cloudAgencyId || distributionAgencyId || null, changed_by: actor ? actor.id : null, changed_at: now }]);
+    if (histError) {
+      console.warn('[customer-tenant] Supabase history insert failed:', histError.message);
+    }
+
+    // ── 4. Create local mirror (operational only) ────────────────────────────
+    const localCustomer = this.db.transaction(() => {
+      this.db.run(
+        'INSERT INTO companies (id, name, status) VALUES (?,?,?)',
+        [customerCompanyId, name, 'ACTIVE'],
+      );
+      // Insert local CTA rows matching the Supabase mappings
+      for (const row of ctaRows) {
+        this.db.run(
+          `INSERT INTO customer_tenant_agencies (company_id, agency_id, provider_company_id, assigned_by, assigned_at)
+           VALUES (?,?,?,?,?)`,
+          [customerCompanyId, row.agency_id || null, row.provider_company_id, row.assigned_by, row.assigned_at],
+        );
+      }
+      this.audit({
+        actorId: actor ? actor.id : null,
+        companyId: providerCompanyId,
+        action: 'CUSTOMER_TENANT_CREATED',
+        entityType: 'CUSTOMER_TENANT',
+        entityId: customerCompanyId,
+        newValues: { name, agency_id: cloudAgencyId, distribution_agency_id: distributionAgencyId, parent_type: parentType, provider_company_id: effectiveProviderCompanyId },
+        req,
+      });
+      return {
+        id: customerCompanyId,
+        name,
+        agencyId: cloudAgencyId,
+        distributionAgencyId,
+        parentType,
+        providerCompanyId: effectiveProviderCompanyId,
+        status: 'ACTIVE',
+        created_at: now,
+      };
+    })();
+
+    return localCustomer;
+  }
+
+  /**
    * Update an agency in Supabase FIRST (authoritative), then update local mirror.
-   * Accepts either a cloud UUID or a local ID. Resolves to cloud UUID via agency_code.
    */
   async updateAgencySupabaseFirst(id, { payload, actor, providerCompanyId, req }) {
     const clean = AgencyService.validateAgencyInput(payload);
+
+    // User-scoped client (caller's JWT): RLS resolves auth.uid() to the actor.
+    // The anon client can neither read nor update RLS-protected agency rows.
+    const { isConfigured } = require('../config/supabase');
+    if (!isConfigured()) {
+      throw new AppError('Supabase not configured', 'SUPABASE_NOT_CONFIGURED', 503);
+    }
+    const client = await this._authenticatedClient();
 
     // Resolve to cloud UUID
     let cloudAgencyId = id;
     const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     if (!uuidRe.test(id)) {
       // Assume it's an agency_code, look up in Supabase
-      const { isConfigured, getSupabaseClient } = require('../config/supabase');
-      if (isConfigured()) {
-        const client = getSupabaseClient();
-        const { data, error } = await client
-          .from('agencies')
-          .select('id')
-          .eq('agency_code', id)
-          .limit(1);
-        if (error) throw new Error(error.message || 'Supabase lookup failed');
-        if (data && data[0]) cloudAgencyId = data[0].id;
-      }
+      const { data, error } = await client
+        .from('agencies')
+        .select('id')
+        .eq('agency_code', id)
+        .limit(1);
+      if (error) throw new AppError(error.message || 'Supabase lookup failed', 'SUPABASE_LOOKUP_FAILED', 502);
+      if (data && data[0]) cloudAgencyId = data[0].id;
     }
 
     // 1. Update in Supabase (authoritative)
-    const { isConfigured, getSupabaseClient } = require('../config/supabase');
-    if (!isConfigured()) {
-      throw new Error('Supabase not configured');
-    }
-    const client = getSupabaseClient();
-
     const updates = {};
     for (const f of WRITABLE_FIELDS) {
       if (clean[f] !== undefined) updates[f] = clean[f];
     }
     if (Object.keys(updates).length === 0) {
       // No writable fields changed, but we still need to return the agency
-      const agency = await this.getByIdFromSupabase(cloudAgencyId);
+      const agency = await this.getByIdFromSupabase(cloudAgencyId, client);
       return agency;
     }
     updates.updated_at = new Date().toISOString();
@@ -927,12 +1431,13 @@ class AgencyService {
       .update(updates)
       .eq('id', cloudAgencyId);
     if (error) {
-      throw new Error(error.message || 'Supabase agency update failed');
+      throw new AppError(error.message || 'Supabase agency update failed', 'SUPABASE_AGENCY_UPDATE_FAILED', 502);
     }
 
     // 2. Update local mirror (operational only)
     // Resolve local ID by agency_code
-    const supabaseAgency = await this.getByIdFromSupabase(cloudAgencyId);
+    const supabaseAgency = await this.getByIdFromSupabase(cloudAgencyId, client);
+    await this._ensureLocalAgencyStub(supabaseAgency, providerCompanyId);
     let localId = id;
     if (supabaseAgency && supabaseAgency.agency_code) {
       const localByCode = this.findByCode(supabaseAgency.agency_code);
@@ -983,7 +1488,7 @@ class AgencyService {
       // stub and keep the rest of the flow unchanged.
       const { isConfigured, getSupabaseClient } = require('../config/supabase');
       if (!isConfigured()) throw err;
-      const client = getSupabaseClient();
+      const client = (await this._userScopedClient()) || getSupabaseClient();
       const cloud = await this._findSupabaseAgency(client, id);
       if (!cloud) throw err;
       await this._ensureLocalAgencyStub(cloud, providerCompanyId);
@@ -1046,28 +1551,31 @@ class AgencyService {
       throw new ValidationError('A reason is required to suspend an agency.');
     }
 
+    // User-scoped client (caller's JWT) for all cloud reads/writes below.
+    const { isConfigured } = require('../config/supabase');
+    if (!isConfigured()) {
+      throw new AppError('Supabase not configured', 'SUPABASE_NOT_CONFIGURED', 503);
+    }
+    const client = await this._authenticatedClient();
+
     // Resolve to cloud UUID
     let cloudAgencyId = id;
     const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     if (!uuidRe.test(id)) {
-      const { isConfigured, getSupabaseClient } = require('../config/supabase');
-      if (isConfigured()) {
-        const client = getSupabaseClient();
-        const { data, error } = await client
-          .from('agencies')
-          .select('id, status')
-          .eq('agency_code', id)
-          .limit(1);
-        if (error) throw new Error(error.message || 'Supabase lookup failed');
-        if (data && data[0]) {
-          cloudAgencyId = data[0].id;
-          // Validate transition using cloud status
-          AgencyService.assertTransition(data[0].status, status);
-        }
+      const { data, error } = await client
+        .from('agencies')
+        .select('id, status')
+        .eq('agency_code', id)
+        .limit(1);
+      if (error) throw new AppError(error.message || 'Supabase lookup failed', 'SUPABASE_LOOKUP_FAILED', 502);
+      if (data && data[0]) {
+        cloudAgencyId = data[0].id;
+        // Validate transition using cloud status
+        AgencyService.assertTransition(data[0].status, status);
       }
     } else {
       // Validate transition using cloud status
-      const cloudAgency = await this.getByIdFromSupabase(cloudAgencyId);
+      const cloudAgency = await this.getByIdFromSupabase(cloudAgencyId, client);
       AgencyService.assertTransition(cloudAgency.status, status);
     }
 
@@ -1075,12 +1583,6 @@ class AgencyService {
     const now = new Date().toISOString();
 
     // 1. Update in Supabase (authoritative)
-    const { isConfigured, getSupabaseClient } = require('../config/supabase');
-    if (!isConfigured()) {
-      throw new Error('Supabase not configured');
-    }
-    const client = getSupabaseClient();
-
     const updates = {
       status,
       is_active: isActive,
@@ -1097,7 +1599,7 @@ class AgencyService {
       .update(updates)
       .eq('id', cloudAgencyId);
     if (error) {
-      throw new Error(error.message || 'Supabase agency status update failed');
+      throw new AppError(error.message || 'Supabase agency status update failed', 'SUPABASE_AGENCY_STATUS_UPDATE_FAILED', 502);
     }
 
     // 2. Insert status history in Supabase
@@ -1106,12 +1608,12 @@ class AgencyService {
     const historyPayload = {
       id: historyId,
       agency_id: cloudAgencyId,
-      status,
-      previous_status: null, // We don't have the previous status from Supabase easily, but it's in the history
+      from_status: null,
+      to_status: status,
+      reason: reason ? String(reason).trim() : null,
       changed_by: actor ? actor.id : null,
       changed_at: now,
     };
-    // Note: previous_status would require a prior read; we skip for simplicity as the local mirror will have it
     const { error: historyError } = await client
       .from('agency_status_history')
       .insert([historyPayload]);
@@ -1121,7 +1623,8 @@ class AgencyService {
 
     // 3. Update local mirror (operational only)
     // Resolve local ID by agency_code
-    const supabaseAgency = await this.getByIdFromSupabase(cloudAgencyId);
+    const supabaseAgency = await this.getByIdFromSupabase(cloudAgencyId, client);
+    await this._ensureLocalAgencyStub(supabaseAgency, providerCompanyId);
     let localId = id;
     if (supabaseAgency && supabaseAgency.agency_code) {
       const localByCode = this.findByCode(supabaseAgency.agency_code);
@@ -1207,7 +1710,7 @@ class AgencyService {
       } catch (err) {
         const { isConfigured, getSupabaseClient } = require('../config/supabase');
         if (!isConfigured()) throw err;
-        const client = getSupabaseClient();
+        const client = (await this._userScopedClient()) || getSupabaseClient();
         const cloud = await this._findSupabaseAgency(client, agencyId);
         if (!cloud) throw err;
         await this._ensureLocalAgencyStub(cloud, providerCompanyId);
@@ -1500,11 +2003,12 @@ class AgencyService {
 }
 
 // Resolved Supabase client for MC routes: prefers the explicitly provided
-// client (service-role on trusted hosts), else the user-scoped RLS client.
+// client (service-role on trusted hosts), else the authenticated user-scoped RLS client.
+// Fails closed with AuthorizationError when no authenticated user token is available.
 // Exported so route handlers share one resolution path with the service.
 async function getResolvedSupabaseClient(serviceLike) {
   const svc = serviceLike || new AgencyService(null);
-  return svc._userScopedClient();
+  return svc._authenticatedClient();
 }
 
 module.exports = {

@@ -117,16 +117,27 @@ async function readCloudProfile(deps) {
 
   if (agencyId) {
     // 5a. The agency's own tenant company (agencies_subtree_read).
+    //     A linked agency that is not ACTIVE (PENDING/SUSPENDED/TERMINATED)
+    //     blocks login entirely — suspension must take effect at sign-in,
+    //     not only on subsequent requests.
+    let agencyRowSeen = false;
     try {
       const ar = await withTimeout(
-        Promise.resolve(client.from('agencies').select('company_id').eq('id', agencyId).limit(1)),
+        Promise.resolve(client.from('agencies').select('company_id, status').eq('id', agencyId).limit(1)),
         timeoutMs, 'agency',
       );
       if (!ar.__timeout && !ar.error && ar.value && !ar.value.error) {
         const arow = row0(ar.value.data);
-        if (arow && arow.company_id) companyId = arow.company_id;
+        if (arow) {
+          agencyRowSeen = true;
+          if (String(arow.status || '').toUpperCase() !== 'ACTIVE') {
+            return { ok: false, reason: 'AGENCY_NOT_ACTIVE' };
+          }
+          if (arow.company_id) companyId = arow.company_id;
+        }
       }
     } catch (e) { /* ignore */ }
+    if (!agencyRowSeen) return { ok: false, reason: 'AGENCY_NOT_FOUND' };
 
     // 5b. Customer tenant company mapping (cta_subtree_read).
     if (!companyId) {
