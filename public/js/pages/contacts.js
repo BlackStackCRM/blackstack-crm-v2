@@ -81,12 +81,14 @@ window.PageModules.contacts = {
 
   async load() {
     const container = document.getElementById('contacts-table');
+    if (!container) return; // page unmounted mid-flight
     container.innerHTML = '<div class="p-12 text-center"><span class="material-symbols-outlined text-[32px] animate-spin text-on-surface-variant">progress_activity</span></div>';
 
     try {
       const params = { page: this.state.page, pageSize: this.state.pageSize, search: this.state.search, status: this.state.status, tag: this.state.tag };
       Object.keys(params).forEach(k => { if (!params[k]) delete params[k]; });
       const res = await API.get('/contacts', params);
+      if (!container) return; // page unmounted while request was in flight
       const data = res?.data || res || {};
       const items = data.items || data.contacts || data || [];
       const total = data.total || items.length;
@@ -119,7 +121,7 @@ window.PageModules.contacts = {
         this.pagination.update({ page: this.state.page, totalItems: total, totalPages: Math.max(1, Math.ceil(total / this.state.pageSize)) });
       }
     } catch (err) {
-      ErrorState.render(container, () => this.load());
+      if (container) ErrorState.render(container, () => this.load());
     }
   },
 

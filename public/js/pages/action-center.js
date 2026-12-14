@@ -24,10 +24,12 @@ window.PageModules.actionCenter = {
 
   async load() {
     const container = document.getElementById('actions-container');
+    if (!container) return; // page unmounted mid-flight
     container.innerHTML = '<div class="py-12 text-center"><span class="material-symbols-outlined text-[32px] animate-spin text-on-surface-variant">progress_activity</span></div>';
 
     try {
       const res = await API.get('/ai/action-center');
+      if (!container) return; // page unmounted while request was in flight
       const data = res || {};
       const actions = data.actions || [];
 
@@ -49,6 +51,7 @@ window.PageModules.actionCenter = {
         return '<div class="space-y-stack-sm"><h2 class="font-h3 text-h3 text-on-surface flex items-center gap-stack-sm"><span class="px-2 py-0.5 rounded text-[11px] font-semibold ' + badgeColors[priority] + '">' + priority + '</span> ' + items.length + ' action' + (items.length > 1 ? 's' : '') + '</h2>' + items.map(a => this.actionCard(a, colors[priority])).join('') + '</div>';
       }).join('');
     } catch (err) {
+      if (!container) return;
       container.innerHTML = '<p class="text-center text-on-surface-variant py-12">Unable to load action center</p>';
     }
   },

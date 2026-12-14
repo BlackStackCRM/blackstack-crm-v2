@@ -65,6 +65,7 @@ window.PageModules.payables = {
 
   async load() {
     const container = document.getElementById('pay-table');
+    if (!container) return; // page unmounted mid-flight
     container.innerHTML = '<div class="p-12 text-center"><span class="material-symbols-outlined text-[32px] animate-spin text-on-surface-variant">progress_activity</span></div>';
     try {
       const params = {
@@ -74,11 +75,12 @@ window.PageModules.payables = {
       };
       Object.keys(params).forEach(k => { if (!params[k]) delete params[k]; });
       const res = await API.get('/accounting/payables', params);
+      if (!container) return; // page unmounted while request was in flight
       const data = res?.data || res || {};
       const items = data.items || [];
       const total = data.total || items.length;
       this.renderTable(container, items, total);
-    } catch { ErrorState.render(container, () => this.load()); }
+    } catch { if (container) ErrorState.render(container, () => this.load()); }
   },
 
   async loadSummary() {
@@ -86,7 +88,9 @@ window.PageModules.payables = {
       const res = await API.get('/accounting/payables/summary');
       const s = res?.data || res || {};
       const aging = s.aging?.[0] || {};
-      document.getElementById('pay-summary').innerHTML = [
+      const container = document.getElementById('pay-summary');
+      if (!container) return;
+      container.innerHTML = [
         this.summaryCard('Total Payables', this.fmt(s.total_outstanding), 'payment', 'bg-red-100 text-red-700'),
         this.summaryCard('Overdue', this.fmt(aging?.total_overdue), 'warning', 'bg-orange-100 text-orange-700'),
         this.summaryCard('0-30 days', this.fmt(aging?.aging_0_30 || aging?.d0_30), 'calendar_month', 'bg-yellow-100 text-yellow-700'),

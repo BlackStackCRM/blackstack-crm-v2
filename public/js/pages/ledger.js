@@ -89,8 +89,11 @@ window.PageModules.ledger = {
 
   async load() {
     const container = document.getElementById('ledger-content');
-    this.state.dateFrom = document.getElementById('ledger-from').value;
-    this.state.dateTo = document.getElementById('ledger-to').value;
+    if (!container) return; // page unmounted mid-flight
+    const fromEl = document.getElementById('ledger-from');
+    const toEl = document.getElementById('ledger-to');
+    this.state.dateFrom = fromEl ? fromEl.value : '';
+    this.state.dateTo = toEl ? toEl.value : '';
 
     if (!this.state.accountId) {
       container.innerHTML = '<p class="text-on-surface-variant">Select an account to view its ledger.</p>';
@@ -102,6 +105,7 @@ window.PageModules.ledger = {
       const params = { start_date: this.state.dateFrom, end_date: this.state.dateTo };
       Object.keys(params).forEach(k => { if (!params[k]) delete params[k]; });
       const res = await API.get(`/accounting/ledger/${this.state.accountId}`, params);
+      if (!container) return; // page unmounted while request was in flight
       const data = res?.data || res || {};
       const items = data.items || data.entries || [];
 

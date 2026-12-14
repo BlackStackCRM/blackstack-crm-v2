@@ -130,6 +130,14 @@ async function readWalletScope(deps) {
       accountInfoMap.set(co.id, { ...co, type, agencyId });
     }
 
+    // Mark the Mother Company's own account as platform type
+    if (provider) {
+      const mcInfo = accountInfoMap.get(provider);
+      if (mcInfo) {
+        accountInfoMap.set(provider, { ...mcInfo, type: 'platform' });
+      }
+    }
+
     return {
       ok: true,
       role: 'platform',

@@ -66,6 +66,7 @@ window.PageModules.receivables = {
 
   async load() {
     const container = document.getElementById('rec-table');
+    if (!container) return; // page unmounted mid-flight
     container.innerHTML = '<div class="p-12 text-center"><span class="material-symbols-outlined text-[32px] animate-spin text-on-surface-variant">progress_activity</span></div>';
     try {
       const params = {
@@ -75,11 +76,12 @@ window.PageModules.receivables = {
       };
       Object.keys(params).forEach(k => { if (!params[k]) delete params[k]; });
       const res = await API.get('/accounting/receivables', params);
+      if (!container) return; // page unmounted while request was in flight
       const data = res?.data || res || {};
       const items = data.items || [];
       const total = data.total || items.length;
       this.renderTable(container, items, total);
-    } catch { ErrorState.render(container, () => this.load()); }
+    } catch { if (container) ErrorState.render(container, () => this.load()); }
   },
 
   async loadSummary() {
@@ -88,6 +90,7 @@ window.PageModules.receivables = {
       const s = res?.data || res || {};
       const aging = s.aging?.[0] || {};
       const container = document.getElementById('acc-recent-summary');
+      if (!container) return;
       container.innerHTML = [
         this.summaryCard('Total Receivables', this.fmt(s.total_outstanding), 'account_balance', 'bg-blue-100 text-blue-700'),
         this.summaryCard('Overdue', this.fmt(aging?.total_overdue), 'warning', 'bg-red-100 text-red-700'),

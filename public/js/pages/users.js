@@ -64,6 +64,7 @@ window.PageModules.users = {
 
   async load() {
     const container = document.getElementById('usr-table');
+    if (!container) return; // page unmounted mid-flight
     container.innerHTML = '<div class="p-12 text-center"><span class="material-symbols-outlined text-[32px] animate-spin text-on-surface-variant">progress_activity</span></div>';
     try {
       const params = { ...this.state };
@@ -72,6 +73,7 @@ window.PageModules.users = {
       if (params.status) params.status = params.status.toUpperCase();
       Object.keys(params).forEach(k => { if (!params[k]) delete params[k]; });
       const res = await API.get('/users', params);
+      if (!container) return; // page unmounted while request was in flight
       const data = res?.data || res || {};
       const items = data.items || data.users || data || [];
       // API stores/snake_cases some fields: full_name, last_login_at. Normalize
@@ -83,7 +85,7 @@ window.PageModules.users = {
       }));
       const total = data.total || items.length;
       this.renderTable(container, norm, total);
-    } catch { ErrorState.render(container, () => this.load()); }
+    } catch { if (container) ErrorState.render(container, () => this.load()); }
   },
 renderTable(container, items, total) {
     this.table = new DataTable(container, {

@@ -15,11 +15,14 @@
 const fs = require('fs');
 const path = require('path');
 
-const FILE_NAME = 'cloud-session.bin';
+const FILE_NAME = process.env.BLACKSTACK_SESSION_STORE_FILE || 'cloud-session.bin';
 
 /** Resolve the file path lazily — electron.app is unavailable at import time
  *  in some test harnesses. */
 function storePath(electronApp) {
+  // TEST OVERRIDE: allow callers (dev/QA harness only) to point the encrypted
+  // refresh-token store at a different userData dir.
+  if (process.env.BLACKSTACK_SESSION_STORE_PATH) return process.env.BLACKSTACK_SESSION_STORE_PATH;
   return path.join(electronApp.getPath('userData'), FILE_NAME);
 }
 

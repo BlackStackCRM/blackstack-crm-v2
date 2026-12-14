@@ -68,14 +68,14 @@ class WalletSubscriptionService {
     const info = caller.walletScope.accountInfoMap.get(companyId);
     if (!info) throw new NotFoundError('Account', companyId);
     return info;
-  }
+}
 
   accessibleCompanyIds(caller) {
     if (!caller || !caller.walletScope || !caller.walletScope.ok) {
       throw new AuthorizationError('Supabase wallet scope unavailable.');
     }
     return [...(caller.walletScope.accessibleCompanyIds || [])];
-  }
+}
 
   assertCanSee(caller, companyId) {
     if (!this.accessibleCompanyIds(caller).includes(companyId)) throw new AuthorizationError('You do not have access to this account wallet.');
@@ -83,8 +83,8 @@ class WalletSubscriptionService {
 
   ensureWallet(companyId) {
     this.db.run('INSERT OR IGNORE INTO wallets(company_id) VALUES (?)', companyId);
-    return this.db.get('SELECT * FROM wallets WHERE company_id=?', [companyId]);
-  }
+    return this.db.get('SELECT * FROM wallets WHERE company_id=?', [companyId]) || null;
+}
 
   audit(actorId, action, entityType, entityId, values, companyId = 'default') {
     this.db.run('INSERT INTO audit_logs(id,company_id,user_id,action,entity_type,entity_id,new_values_json) VALUES(?,?,?,?,?,?,?)', id('audit'), companyId || 'default', actorId, action, entityType, entityId, JSON.stringify(values || {}));
@@ -94,21 +94,38 @@ class WalletSubscriptionService {
     const caller = this.caller(userId);
     const ids = this.accessibleCompanyIds(caller);
     if (!ids.length) return { wallets: [], transactions: [] };
-    ids.forEach((companyId) => this.ensureWallet(companyId));
     const marks = ids.map(() => '?').join(',');
-    const wallets = this.db.all(`SELECT w.company_id, c.name AS account_name, w.balance_minor, w.currency, w.updated_at FROM wallets w JOIN companies c ON c.id=w.company_id WHERE w.company_id IN (${marks}) ORDER BY c.name`, ids)
-      .map((w) => ({ ...w, ...this.accountInfo(w.company_id, caller), balance: w.balance_minor / 100 }));
+    const walletRows = this.db.all(`SELECT company_id, balance_minor, currency, updated_at FROM wallets WHERE company_id IN (${marks})`, ids);
+    const walletByCompany = new Map(walletRows.map((w) => [w.company_id, w]));
+    const wallets = ids.map((companyId) => {
+      const info = this.accountInfo(companyId, caller);
+      const wallet = walletByCompany.get(companyId);
+      const balanceMinor = wallet ? wallet.balance_minor : 0;
+      return {
+        companyId: companyId,
+        accountName: info.name,
+        type: info.type,
+        balanceMinor: balanceMinor,
+        balance: balanceMinor / 100,
+        currency: wallet ? wallet.currency : 'INR',
+        updatedAt: wallet ? wallet.updated_at : null,
+        agencyId: info.agencyId,
+        status: info.status,
+      };
+    });
     const transactions = this.db.all(`SELECT * FROM wallet_transactions WHERE receiver_company_id IN (${marks}) OR sender_company_id IN (${marks}) ORDER BY created_at DESC`, [...ids, ...ids]);
     return { wallets, transactions: transactions.map((t) => ({ ...t, amount: t.amount_minor / 100, senderPreviousBalance: t.sender_previous_minor == null ? null : t.sender_previous_minor / 100, senderUpdatedBalance: t.sender_updated_minor == null ? null : t.sender_updated_minor / 100, receiverPreviousBalance: t.receiver_previous_minor / 100, receiverUpdatedBalance: t.receiver_updated_minor / 100 })) };
-  }
+}
 
   walletDetails(userId, companyId) {
     const caller = this.caller(userId);
     this.assertCanSee(caller, companyId);
     const wallet = this.ensureWallet(companyId);
+    const info = this.accountInfo(companyId, caller);
+    const balanceMinor = wallet ? wallet.balance_minor : 0;
     const transactions = this.db.all('SELECT * FROM wallet_transactions WHERE receiver_company_id=? OR sender_company_id=? ORDER BY created_at DESC', [companyId, companyId]);
-    return { wallet: { ...wallet, ...this.accountInfo(companyId, caller), balance: wallet.balance_minor / 100 }, transactions: transactions.map((t) => ({ ...t, amount: t.amount_minor / 100 })) };
-  }
+    return { wallet: { ...(wallet || { company_id: companyId, balance_minor: 0, currency: 'INR', updated_at: null }), ...info, balance: balanceMinor / 100 }, transactions: transactions.map((t) => ({ ...t, amount: t.amount_minor / 100 })) };
+}
 
   credit(userId, targetCompanyId, amount, idempotencyKey, description) {
     const caller = this.caller(userId);
@@ -145,14 +162,17 @@ class WalletSubscriptionService {
         return current;
       }
       const recipient = this.ensureWallet(targetCompanyId);
+      if (!recipient) throw new NotFoundError('Wallet', targetCompanyId);
       let senderBefore = null; let senderAfter = null;
       if (senderCompanyId && caller.role !== 'platform') {
         const sender = this.ensureWallet(senderCompanyId);
+        if (!sender) throw new NotFoundError('Wallet', senderCompanyId);
         if (sender.balance_minor < amountMinor) throw new AppError('Insufficient wallet balance.', 'INSUFFICIENT_WALLET_BALANCE', 409);
         senderBefore = sender.balance_minor; senderAfter = senderBefore - amountMinor;
         this.db.run('UPDATE wallets SET balance_minor=?, updated_at=CURRENT_TIMESTAMP WHERE company_id=? AND balance_minor=?', senderAfter, senderCompanyId, senderBefore);
       } else if (senderCompanyId) {
         const treasury = this.ensureWallet(senderCompanyId);
+        if (!treasury) throw new NotFoundError('Wallet', senderCompanyId);
         senderBefore = treasury.balance_minor;
         senderAfter = treasury.balance_minor;
       }

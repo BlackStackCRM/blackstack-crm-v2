@@ -42,14 +42,16 @@ window.PageModules.notes = {
 
   async load() {
     const container = document.getElementById('notes-list');
+    if (!container) return; // page unmounted mid-flight
     container.innerHTML = '<div class="col-span-3 p-12 text-center"><span class="material-symbols-outlined text-[32px] animate-spin text-on-surface-variant">progress_activity</span></div>';
     try {
       const params = { search: this.state.search };
       Object.keys(params).forEach(k => { if (!params[k]) delete params[k]; });
       const res = await API.get('/notes', params);
+      if (!container) return; // page unmounted while request was in flight
       const items = res?.data?.items || res?.items || res?.data || res || [];
       this.renderList(container, items);
-    } catch { ErrorState.render(container, () => this.load()); }
+    } catch { if (container) ErrorState.render(container, () => this.load()); }
   },
 
   renderList(container, items) {

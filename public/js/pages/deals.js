@@ -124,16 +124,18 @@ window.PageModules.deals = {
 
   async load() {
     const container = document.getElementById('deals-table');
+    if (!container) return; // page unmounted mid-flight
     container.innerHTML = '<div class="p-12 text-center"><span class="material-symbols-outlined text-[32px] animate-spin text-on-surface-variant">progress_activity</span></div>';
     try {
       const params = { page: this.state.page, pageSize: this.state.pageSize, search: this.state.search, stage_id: this.state.stage, status: this.state.status, ownerId: this.state.owner };
       Object.keys(params).forEach(k => { if (!params[k]) delete params[k]; });
       const res = await API.get('/deals', params);
+      if (!container) return; // page unmounted while request was in flight
       const data = res?.items ? res : (res?.data || res || {});
       const items = data.items || data.deals || [];
       const total = data.total || data.pagination?.total || items.length;
       this.renderTable(container, items, total);
-    } catch { ErrorState.render(container, () => this.load()); }
+    } catch { if (container) ErrorState.render(container, () => this.load()); }
   },
 
   renderTable(container, items, total) {

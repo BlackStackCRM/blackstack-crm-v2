@@ -67,6 +67,7 @@ window.PageModules.bills = {
 
   async load() {
     const container = document.getElementById('bill-table');
+    if (!container) return; // page unmounted mid-flight
     container.innerHTML = '<div class="p-12 text-center"><span class="material-symbols-outlined text-[32px] animate-spin text-on-surface-variant">progress_activity</span></div>';
     try {
       const params = {
@@ -76,11 +77,12 @@ window.PageModules.bills = {
       };
       Object.keys(params).forEach(k => { if (!params[k]) delete params[k]; });
       const res = await API.get('/accounting/bills', params);
+      if (!container) return; // page unmounted while request was in flight
       const data = res?.data || res || {};
       const items = data.items || data.bills || [];
       const total = data.total || items.length;
       this.renderTable(container, items, total);
-    } catch { ErrorState.render(container, () => this.load()); }
+    } catch { if (container) ErrorState.render(container, () => this.load()); }
   },
 
   renderTable(container, items, total) {

@@ -87,18 +87,20 @@ window.PageModules.accounting = {
       const [dashRes] = await Promise.all([
         API.get('/accounting/dashboard', params)
       ]);
+      if (!document.getElementById('acc-dashboard-stats') || !document.getElementById('acc-dashboard-charts')) return; // page unmounted
       const d = dashRes?.data || dashRes || {};
 
       this.renderStats(d);
       this.renderCharts(d);
     } catch (err) {
       const container = document.getElementById('acc-dashboard-stats');
-      container.innerHTML = '<div class="p-12 text-center"><span class="material-symbols-outlined text-[32px] text-error">error</span><p class="text-on-surface-variant mt-2">' + (err.message || 'Failed to load dashboard') + '</p></div>';
+      if (container) container.innerHTML = '<div class="p-12 text-center"><span class="material-symbols-outlined text-[32px] text-error">error</span><p class="text-on-surface-variant mt-2">' + (err.message || 'Failed to load dashboard') + '</p></div>';
     }
   },
 
   renderStats(d) {
     const container = document.getElementById('acc-dashboard-stats');
+    if (!container) return;
     container.innerHTML = [
       this.metricCard('Cash Balance', this.fmt(d.cash_balance), 'account_balance', 'bg-blue-100 text-blue-700'),
       this.metricCard('Total Receivables', this.fmt(d.total_receivables), 'trending_up', 'bg-green-100 text-green-700'),
@@ -123,6 +125,7 @@ window.PageModules.accounting = {
 
   renderCharts(d) {
     const container = document.getElementById('acc-dashboard-charts');
+    if (!container) return;
     const monthlyRevenue = d.monthly_revenue_trend || [];
     const monthlyExpense = d.monthly_expense_trend || [];
 
@@ -145,6 +148,7 @@ window.PageModules.accounting = {
 
     // Render simple bar chart using canvas-free approach (CSS bars)
     const chartEl = document.getElementById('acc-chart-revenue');
+    if (!chartEl) return;
     if (data.length > 0) {
       const max = Math.max(...data.map(d => Math.max(d.revenue, d.expense)), 1);
       chartEl.innerHTML = `
@@ -170,6 +174,7 @@ window.PageModules.accounting = {
 
     // Aging
     const agingEl = document.getElementById('acc-aging');
+    if (!agingEl) return;
     const aging = d.receivable_aging?.[0] || {};
     const buckets = [
       { label: 'Current', value: parseFloat(aging.current || 0) },

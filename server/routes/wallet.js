@@ -11,13 +11,12 @@ const router = express.Router();
 router.use((req, res, next) => {
   Promise.resolve(authMiddleware(req, res, next)).catch(next);
 });
-// Phase 1N-A: attach the Supabase-backed wallet scope for non-platform accounts.
-// Mother Company / platform keeps claim-based role checks (no scope required) and
-// fails closed for wallet listing until migration 108 is deployed.
+// Phase 1N-A: attach the Supabase-backed wallet scope for ALL accounts,
+// including Mother Company / platform. Wallet listing uses Supabase as the
+// authoritative account source; no local SQLite company-table fallback.
 router.use(async (req, res, next) => {
   try {
     const role = req.user && req.user.hierarchyRole;
-    if (role === 'platform') { req.user.walletScope = null; return next(); }
     const { getUserAccessToken } = require('../auth/userTokenProvider');
     const { decodeUnsafe } = require('../auth/cloudSession');
     const { getSupabaseUrl, getAnonKey, supabaseCreateClient } = require('../config/supabase');

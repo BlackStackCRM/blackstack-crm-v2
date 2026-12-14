@@ -67,6 +67,7 @@ window.PageModules.leads = {
 
   async loadStages() {
     const board = document.getElementById('leads-board');
+    if (!board) return; // page unmounted mid-flight
     board.innerHTML = '<div class="py-12 text-center w-full"><span class="material-symbols-outlined text-[32px] animate-spin text-on-surface-variant">progress_activity</span></div>';
 
     let leads = [];
@@ -75,6 +76,7 @@ window.PageModules.leads = {
       leads = res?.items || res?.data?.items || res || [];
     } catch { leads = []; }
 
+    if (!board) return; // page unmounted while request was in flight
     board.innerHTML = '';
     for (const stage of this.statusStages) {
       const stageLeads = leads.filter(l => (l.leadStatus || l.lead_status) === stage.id);

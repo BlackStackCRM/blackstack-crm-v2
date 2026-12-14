@@ -45,6 +45,7 @@ window.PageModules.appointments = {
 
   async load() {
     const container = document.getElementById('appointments-table');
+    if (!container) return; // page unmounted mid-flight
     container.innerHTML = '<div class="p-12 text-center"><span class="material-symbols-outlined text-[32px] animate-spin text-on-surface-variant">progress_activity</span></div>';
 
     try {
@@ -52,7 +53,7 @@ window.PageModules.appointments = {
       if (this.outcomeFilter) params.outcome = this.outcomeFilter;
       const res = await API.get('/appointments', { limit: 100, ...params });
       const items = res?.items || res?.data?.items || [];
-
+      if (!container) return; // page unmounted while request was in flight
       if (!items.length) {
         container.innerHTML = '<div class="p-12 text-center"><span class="material-symbols-outlined text-[48px] text-on-surface-variant/40 mb-2">event_busy</span><p class="font-body-md text-body-md text-on-surface-variant">No appointments found</p></div>';
         return;
@@ -60,6 +61,7 @@ window.PageModules.appointments = {
 
       container.innerHTML = '<table class="w-full"><thead class="bg-surface-container-low text-on-surface-variant font-label-md text-label-md uppercase tracking-wider"><tr><th class="text-left py-2 px-2 font-semibold">Title</th><th class="text-left py-2 px-2 font-semibold">Contact</th><th class="text-left py-2 px-2 font-semibold">Start</th><th class="text-left py-2 px-2 font-semibold">End</th><th class="text-left py-2 px-2 font-semibold">Location</th><th class="text-left py-2 px-2 font-semibold">Outcome</th></tr></thead><tbody class="divide-y divide-outline-variant/30 font-body-md text-body-md text-on-surface">' + items.map(a => '<tr><td class="py-2.5 px-2">' + (a.title || '') + '</td><td class="py-2.5 px-2">' + (a.firstName || '') + ' ' + (a.lastName || '') + '</td><td class="py-2.5 px-2 text-on-surface-variant">' + new Date(a.startTime).toLocaleString() + '</td><td class="py-2.5 px-2 text-on-surface-variant">' + (a.endTime ? new Date(a.endTime).toLocaleString() : '—') + '</td><td class="py-2.5 px-2 text-on-surface-variant">' + (a.location || '—') + '</td><td class="py-2.5 px-2">' + StatusBadge.render(a.outcome || 'scheduled') + '</td></tr>').join('') + '</tbody></table>';
     } catch (err) {
+      if (!container) return;
       container.innerHTML = '<div class="p-12 text-center"><p class="font-body-md text-body-md text-error">Failed to load appointments</p></div>';
     }
   },

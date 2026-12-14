@@ -62,7 +62,8 @@ window.PageModules.outstanding = {
       const recAging = rec.aging?.[0] || {};
       const payAging = pay.aging?.[0] || {};
 
-      document.getElementById('out-summary').innerHTML = [
+      const summaryEl = document.getElementById('out-summary');
+      if (summaryEl) summaryEl.innerHTML = [
         this.sumCard('Total Receivables', this.fmt(rec.total_outstanding), 'account_balance', 'bg-blue-100 text-blue-700'),
         this.sumCard('Total Payables', this.fmt(pay.total_outstanding), 'payment', 'bg-red-100 text-red-700'),
         this.sumCard('Overdue Receivables', this.fmt(recAging?.total_overdue), 'schedule', 'bg-orange-100 text-orange-700'),
@@ -78,7 +79,8 @@ window.PageModules.outstanding = {
         { label: '180+ days', value: parseFloat(recAging?.aging_180_plus || recAging?.d180_plus || 0) }
       ];
       const recMax = Math.max(...recBuckets.map(b => b.value), 1);
-      document.getElementById('out-recaging').innerHTML = recBuckets.map(b => this.agingBar(b.label, b.value, recMax, this.fmt(b.value))).join('');
+      const recAgingEl = document.getElementById('out-recaging');
+      if (recAgingEl) recAgingEl.innerHTML = recBuckets.map(b => this.agingBar(b.label, b.value, recMax, this.fmt(b.value))).join('');
 
       // Payable aging bars
       const payBuckets = [
@@ -89,7 +91,8 @@ window.PageModules.outstanding = {
         { label: '180+ days', value: parseFloat(payAging?.aging_180_plus || payAging?.d180_plus || 0) }
       ];
       const payMax = Math.max(...payBuckets.map(b => b.value), 1);
-      document.getElementById('out-payaging').innerHTML = payBuckets.map(b => this.agingBar(b.label, b.value, payMax, this.fmt(b.value))).join('');
+      const payAgingEl = document.getElementById('out-payaging');
+      if (payAgingEl) payAgingEl.innerHTML = payBuckets.map(b => this.agingBar(b.label, b.value, payMax, this.fmt(b.value))).join('');
     } catch (err) {
       console.error('Outstanding load error:', err);
     }

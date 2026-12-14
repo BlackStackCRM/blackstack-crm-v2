@@ -684,7 +684,7 @@ window.PageModules['customer-bills'] = {
 
   async loadBills() {
     const container = document.getElementById('cb-table');
-    if (!container) return;
+    if (!container) return; // page unmounted mid-flight
     container.innerHTML = '<div class="p-12 text-center"><span class="material-symbols-outlined text-[32px] animate-spin text-on-surface-variant">progress_activity</span></div>';
     try {
       const s = this.state;
@@ -703,13 +703,14 @@ window.PageModules['customer-bills'] = {
       };
       Object.keys(params).forEach(k => { if (!params[k]) delete params[k]; });
       const res = await API.get('/customer-bills', params);
+      if (!container) return; // page unmounted while request was in flight
       const data = res?.data || res || {};
       const items = (data.items || []).map(r => this.normBill(r));
       const total = data.total ?? data.pagination?.total ?? items.length;
       this.lastItems = items; this.lastTotal = total;
       this.renderTable(container, items, total);
       this.renderChips();
-    } catch (err) { ErrorState.render(container, () => this.loadBills(), 'Unable to load bills'); }
+    } catch (err) { if (container) ErrorState.render(container, () => this.loadBills(), 'Unable to load bills'); }
   },
 
   renderTable(container, items, total) {

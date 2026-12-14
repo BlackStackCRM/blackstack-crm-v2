@@ -64,16 +64,18 @@ window.PageModules.organizations = {
 
   async load() {
     const container = document.getElementById('orgs-table');
+    if (!container) return; // page unmounted mid-flight
     container.innerHTML = '<div class="p-12 text-center"><span class="material-symbols-outlined text-[32px] animate-spin text-on-surface-variant">progress_activity</span></div>';
     try {
       const params = { page: this.state.page, pageSize: this.state.pageSize, search: this.state.search, industry: this.state.industry };
       Object.keys(params).forEach(k => { if (!params[k]) delete params[k]; });
       const res = await API.get('/organizations', params);
+      if (!container) return; // page unmounted while request was in flight
       const data = res?.data || res || {};
       const items = data.items || data.organizations || data || [];
       const total = data.total || items.length;
       this.renderTable(container, items, total);
-    } catch { ErrorState.render(container, () => this.load()); }
+    } catch { if (container) ErrorState.render(container, () => this.load()); }
   },
 
   renderTable(container, items, total) {

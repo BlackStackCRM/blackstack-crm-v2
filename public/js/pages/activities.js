@@ -62,14 +62,16 @@ window.PageModules.activities = {
 
   async load() {
     const container = document.getElementById('act-timeline');
+    if (!container) return; // page unmounted mid-flight
     container.innerHTML = '<div class="p-12 text-center"><span class="material-symbols-outlined text-[32px] animate-spin text-on-surface-variant">progress_activity</span></div>';
     try {
       const params = { ...this.state };
       Object.keys(params).forEach(k => { if (!params[k]) delete params[k]; });
       const res = await API.get('/activities', params);
+      if (!container) return; // page unmounted while request was in flight
       const items = res?.data?.items || res?.items || res?.data || res || [];
       this.renderTimeline(container, items);
-    } catch { ErrorState.render(container, () => this.load()); }
+    } catch { if (container) ErrorState.render(container, () => this.load()); }
   },
 
   renderTimeline(container, items) {

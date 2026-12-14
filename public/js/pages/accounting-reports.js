@@ -93,8 +93,9 @@ window.PageModules['accounting-reports'] = {
 
   async load() {
     const container = document.getElementById('rep-content');
-    this.state.dateFrom = document.getElementById('rep-from').value;
-    this.state.dateTo = document.getElementById('rep-to').value;
+    if (!container) return; // page unmounted mid-flight
+    this.state.dateFrom = document.getElementById('rep-from')?.value;
+    this.state.dateTo = document.getElementById('rep-to')?.value;
 
     container.innerHTML = '<div class="p-12 text-center"><span class="material-symbols-outlined text-[32px] animate-spin text-on-surface-variant">progress_activity</span></div>';
 
@@ -105,21 +106,27 @@ window.PageModules['accounting-reports'] = {
 
       if (this.state.activeTab === 'trial-balance') {
         const res = await API.get('/accounting/reports/trial-balance', params);
+        if (!container) return;
         this.renderTrialBalance(res?.data || res || {});
       } else if (this.state.activeTab === 'profit-loss') {
         const res = await API.get('/accounting/reports/profit-loss', params);
+        if (!container) return;
         this.renderProfitLoss(res?.data || res || {});
       } else if (this.state.activeTab === 'balance-sheet') {
         const res = await API.get('/accounting/reports/balance-sheet', params);
+        if (!container) return;
         this.renderBalanceSheet(res?.data || res || {});
       } else if (this.state.activeTab === 'day-book') {
         const res = await API.get('/accounting/reports/day-book', params);
+        if (!container) return;
         this.renderDayBook(res?.data || res || {});
       } else if (this.state.activeTab === 'cash-flow') {
         const res = await API.get('/accounting/reports/cash-flow', params);
+        if (!container) return;
         this.renderCashFlow(res?.data || res || {});
       } else if (this.state.activeTab === 'ratios') {
         const res = await API.get('/accounting/reports/ratios', params);
+        if (!container) return;
         this.renderRatios(res?.data || res || {});
       }
     } catch (err) {

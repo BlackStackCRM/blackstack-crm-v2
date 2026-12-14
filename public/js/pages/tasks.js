@@ -63,34 +63,44 @@ window.PageModules.tasks = {
     return () => { if (this.searchTimer) clearTimeout(this.searchTimer); };
   },
 
+  // Null-safe DOM helper: prevents "Cannot set properties of null" when a
+  // stale navigation unmounts the Tasks markup before init()/load() finishes.
+  byId(id) { return document.getElementById(id); },
+
   bindEvents() {
-    document.getElementById('task-new').addEventListener('click', () => this.openForm());
-    document.getElementById('task-search').addEventListener('input', (e) => {
+    const on = (id, evt, fn) => { const el = this.byId(id); if (el) el.addEventListener(evt, fn); };
+    on('task-new', 'click', () => this.openForm());
+    on('task-search', 'input', (e) => {
       clearTimeout(this.searchTimer);
       this.searchTimer = setTimeout(() => { this.state.search = e.target.value; this.load(); }, 300);
     });
-    document.getElementById('task-priority').addEventListener('change', (e) => { this.state.priority = e.target.value; this.load(); });
-    document.getElementById('task-assignee').addEventListener('input', (e) => { this.state.assignedTo = e.target.value; this.load(); });
-    document.getElementById('task-from').addEventListener('change', (e) => { this.state.from = e.target.value; this.load(); });
-    document.getElementById('task-to').addEventListener('change', (e) => { this.state.to = e.target.value; this.load(); });
-    document.getElementById('task-bulk-complete').addEventListener('click', () => this.bulkComplete());
-    document.getElementById('task-bulk-delete').addEventListener('click', () => this.bulkDelete());
+    on('task-priority', 'change', (e) => { this.state.priority = e.target.value; this.load(); });
+    on('task-assignee', 'input', (e) => { this.state.assignedTo = e.target.value; this.load(); });
+    on('task-from', 'change', (e) => { this.state.from = e.target.value; this.load(); });
+    on('task-to', 'change', (e) => { this.state.to = e.target.value; this.load(); });
+    on('task-bulk-complete', 'click', () => this.bulkComplete());
+    on('task-bulk-delete', 'click', () => this.bulkDelete());
   },
 
   async load() {
-    const board = document.getElementById('task-board');
+    const board = this.byId('task-board');
+    if (!board) return; // page unmounted mid-flight
     board.innerHTML = '<div class="col-span-4 p-12 text-center"><span class="material-symbols-outlined text-[32px] animate-spin text-on-surface-variant">progress_activity</span></div>';
     try {
       const params = { ...this.state };
       Object.keys(params).forEach(k => { if (!params[k]) delete params[k]; });
       const res = await API.get('/tasks', params);
-      this.data = res?.data?.items || res?.items || res?.data || res || [];
+      this.data = Array.isArray(res?.data?.items) ? res.data.items
+        : Array.isArray(res?.items) ? res.items
+        : Array.isArray(res?.data) ? res.data
+        : Array.isArray(res) ? res : [];
       this.renderBoard();
     } catch { ErrorState.render(board, () => this.load()); }
   },
 renderBoard() {
-    const board = document.getElementById('task-board');
-    const filtered = this.applyFilters(this.data);
+    const board = this.byId('task-board');
+    if (!board) return;
+    const filtered = this.applyFilters(Array.isArray(this.data) ? this.data : []);
     board.innerHTML = this.columns.map(col => {
       const items = filtered.filter(t => col.statuses.includes((t.status || '').toLowerCase()));
       return `
@@ -121,7 +131,7 @@ renderBoard() {
   },
 
   applyFilters(items) {
-    return items.filter(t => {
+    return (Array.isArray(items) ? items : []).filter(t => {
       if (this.state.search && !(t.title || '').toLowerCase().includes(this.state.search.toLowerCase())) return false;
       if (this.state.priority && t.priority !== this.state.priority) return false;
       if (this.state.assignedTo && !(t.assignedTo || '').toLowerCase().includes(this.state.assignedTo.toLowerCase())) return false;
@@ -160,8 +170,10 @@ renderBoard() {
 
   updateBulkUI() {
     const checked = document.querySelectorAll('[data-checkbox]:checked');
-    const bulk = document.getElementById('task-bulk');
-    document.getElementById('task-bulk-count').textContent = `${checked.length} selected`;
+    const bulk = this.byId('task-bulk');
+    const count = this.byId('task-bulk-count');
+    if (!bulk || !count) return;
+    count.textContent = `${checked.length} selected`;
     bulk.classList.toggle('hidden', checked.length === 0);
   },
 
