@@ -99,10 +99,14 @@ function resolveJwtSecret(opts = {}) {
   const env = opts.env || process.env.NODE_ENV || '';
   const secretPath = opts.secretPath || secretFilePath();
 
+  console.log('[jwtSecret] resolveJwtSecret called, JWT_SECRET in process.env:', !!process.env.JWT_SECRET, 'length:', process.env.JWT_SECRET?.length);
+  console.log('[jwtSecret] secretPath:', secretPath, 'exists:', require('fs').existsSync(secretPath));
+
   // 1. Operator-supplied secret always wins. This is how CI, the release gates
   //    and the test suites supply a deterministic value.
   const provided = process.env.JWT_SECRET;
   if (provided && !isWeakSecret(provided)) {
+    console.log('[jwtSecret] Using environment JWT_SECRET');
     return {
       secret: provided,
       source: 'environment',

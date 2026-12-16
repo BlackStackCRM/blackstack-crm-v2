@@ -64,7 +64,10 @@ describe('Phase 2.18 B — anonymous access path removed', () => {
   });
 
   it('the removal is explicit and fail-closed', () => {
-    expect(sync).toMatch(/anon lookup disabled/);
+    // Phase 1P-J: cloudToLocalSync no longer mirrors local account tables —
+    // Supabase is the sole authority and local hierarchy writes are removed.
+    expect(sync).not.toMatch(/\.from\('agency_administrators'\)/);
+    expect(sync).toMatch(/NO LONGER MIRRORED|NO LOCAL MIRROR WRITES/);
   });
 });
 

@@ -55,24 +55,24 @@ function jsonResponse(status, payload) {
 describe('subscription gating and payment activation', () => {
   afterEach(() => vi.clearAllMocks());
 
-  it('blocks a signed-in company with no subscription and identifies NONE', () => {
-    const checkSubscriptionStatus = createCheckSubscriptionStatus(() => ({ get: vi.fn(() => null) }));
+  it('blocks a signed-in company with no subscription and identifies NONE', async () => {
+    const checkSubscriptionStatus = createCheckSubscriptionStatus(async () => ({
+      from: () => ({ select: () => ({ eq: () => ({ order: () => ({ limit: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }) }) }) }),
+    }));
     const res = responseRecorder();
     const next = vi.fn();
-    checkSubscriptionStatus({ user: { companyId: 'company-a' } }, res, next);
+    await checkSubscriptionStatus({ user: { companyId: 'company-a' } }, res, next);
     expect(res.statusCode).toBe(403);
     expect(res.payload).toMatchObject({ error: 'SUBSCRIPTION_INACTIVE', reason: 'NONE' });
     expect(next).not.toHaveBeenCalled();
   });
 
-  it('blocks an expired subscription and keeps only auth, wallet and webhook recovery paths open', () => {
-    const checkSubscriptionStatus = createCheckSubscriptionStatus(() => ({
-      get: vi.fn((sql) => sql.includes('FROM subscriptions')
-        ? { status: 'EXPIRED', end_date: '2025-01-01T23:59:59.999Z' }
-        : { expired: 1 }),
+  it('blocks an expired subscription and keeps only auth, wallet and webhook recovery paths open', async () => {
+    const checkSubscriptionStatus = createCheckSubscriptionStatus(async () => ({
+      from: () => ({ select: () => ({ eq: () => ({ order: () => ({ limit: () => ({ maybeSingle: async () => ({ data: { status: 'EXPIRED', end_date: '2025-01-01T23:59:59.999Z' }, error: null }) }) }) }) }) }),
     }));
     const res = responseRecorder();
-    checkSubscriptionStatus({ user: { companyId: 'company-a' } }, res, vi.fn());
+    await checkSubscriptionStatus({ user: { hierarchyRole: 'agency', companyId: 'company-a' } }, res, vi.fn());
     expect(res.statusCode).toBe(403);
     expect(res.payload.reason).toBe('EXPIRED');
     expect(isSubscriptionBypassPath('/auth/login')).toBe(true);
@@ -82,14 +82,12 @@ describe('subscription gating and payment activation', () => {
     expect(isSubscriptionBypassPath('/subscriptions')).toBe(false);
   });
 
-  it('allows an ACTIVE subscription through when its UTC end date has not passed', () => {
+  it('allows an ACTIVE subscription through when its UTC end date has not passed', async () => {
     const next = vi.fn();
-    const checkSubscriptionStatus = createCheckSubscriptionStatus(() => ({
-      get: vi.fn((sql) => sql.includes('FROM subscriptions')
-        ? { status: 'ACTIVE', end_date: '2099-12-31T23:59:59.999Z' }
-        : { valid: 1 }),
+    const checkSubscriptionStatus = createCheckSubscriptionStatus(async () => ({
+      from: () => ({ select: () => ({ eq: () => ({ order: () => ({ limit: () => ({ maybeSingle: async () => ({ data: { status: 'ACTIVE', end_date: '2099-12-31T23:59:59.999Z' }, error: null }) }) }) }) }) }),
     }));
-    checkSubscriptionStatus({ user: { companyId: 'company-a' } }, responseRecorder(), next);
+    await checkSubscriptionStatus({ user: { hierarchyRole: 'agency', companyId: 'company-a' } }, responseRecorder(), next);
     expect(next).toHaveBeenCalledOnce();
   });
 

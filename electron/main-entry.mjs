@@ -1,8 +1,6 @@
-import * as electron from 'electron/main';
-console.log('electron/main import:', electron);
-console.log('electron keys:', Object.keys(electron));
-const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage } = electron;
-console.log('app:', app);
+// Electron modules are available as globals in the Electron main process
+console.log('Electron main process started');
+console.log('app:', typeof app !== 'undefined' ? 'available' : 'undefined');
 
 // Make modules available globally for CommonJS require
 global.electronModules = { app, BrowserWindow, ipcMain, dialog, shell, safeStorage };

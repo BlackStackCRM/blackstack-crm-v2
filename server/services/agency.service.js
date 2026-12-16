@@ -97,6 +97,68 @@ class AgencyService {
     this.db = db;
   }
 
+  // Supabase-backed trial subscription seeding (replaces local SQLite)
+  async _seedTrialSubscription(companyId, accountType, actorId) {
+    const { getUserAccessToken } = require('../auth/userTokenProvider');
+    const { getSupabaseUrl, getAnonKey, supabaseCreateClient } = require('../config/supabase');
+    const token = await getUserAccessToken();
+    if (!token) { throw new Error('No Supabase access token available for trial seeding'); }
+    const client = supabaseCreateClient(getSupabaseUrl(), getAnonKey(), {
+      global: { headers: { Authorization: `Bearer ${token}` } },
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+
+    // Prevent duplicate trial subscriptions
+    const { data: existing } = await client
+      .from('subscriptions')
+      .select('id')
+      .eq('company_id', companyId)
+      .limit(1)
+      .maybeSingle();
+    if (existing) {
+      console.log('[agency] trial subscription already exists for:', companyId);
+      return { skipped: true, reason: 'already_exists' };
+    }
+
+    const { data: plan } = await client
+      .from('subscription_plans')
+      .select('id, name')
+      .eq('active', true)
+      .eq('account_type', accountType)
+      .order('created_at', { ascending: true })
+      .limit(1)
+      .maybeSingle();
+
+    const trialDays = 14;
+    const startsAt = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + trialDays * 24 * 60 * 60 * 1000).toISOString();
+    const { data, error } = await client
+      .from('subscriptions')
+      .insert({
+        id: generateId('sub'),
+        company_id: companyId,
+        account_type: accountType,
+        plan_id: plan ? plan.id : null,
+        plan_name: plan ? plan.name : 'Trial',
+        amount_minor: 0,
+        duration_days: trialDays,
+        starts_at: startsAt,
+        expires_at: expiresAt,
+        status: 'ACTIVE',
+        payment_status: 'PAID',
+        auto_renew: false,
+        assigned_by: actorId || null,
+        end_date: expiresAt.slice(0, 10) + 'T23:59:59.999Z',
+      })
+      .select()
+      .single();
+    if (error) {
+      throw new Error('Trial subscription insert failed: ' + error.message);
+    }
+    console.log('[agency] seeded trial subscription via Supabase:', { companyId, expiresAt });
+    return { ok: true, subscription: data };
+  }
+
   // ── validation ─────────────────────────────────────────────────────────────
 
   static validateAgencyCode(code) {
@@ -736,42 +798,10 @@ class AgencyService {
       // agency is not immediately 403'd by checkSubscriptionStatus on its
       // first login. Without this the dashboard (and therefore the wallet /
       // recharge screen the operator needs to actually pay) never loads.
-      try {
-        const plan = this.db.get(
-          "SELECT id, name FROM subscription_plans ORDER BY rowid LIMIT 1",
-        );
-        const trialDays = 14;
-        const startsAt = new Date().toISOString();
-        const expiresAt = new Date(Date.now() + trialDays * 24 * 60 * 60 * 1000).toISOString();
-        this.db.run(
-          `INSERT INTO subscriptions
-             (id, company_id, account_type, plan_id, plan_name, amount_minor,
-              duration_days, starts_at, expires_at, status, payment_status,
-              auto_renew, assigned_by, end_date)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          [
-            generateId('sub'),
-            agencyCompanyId,
-            'agency',
-            plan ? plan.id : null,
-            plan ? plan.name : 'Trial',
-            0,
-            trialDays,
-            startsAt,
-            expiresAt,
-            'ACTIVE',
-            'PAID',
-            0,
-            actor ? actor.id : null,
-            expiresAt.slice(0, 10) + 'T23:59:59.999Z',
-          ],
-        );
-        console.log('[agency] seeded trial subscription for new agency:', { agencyId, agencyCompanyId, expiresAt });
-      } catch (trialErr) {
-        // Non-fatal: the subscription middleware also exempts the dashboard
-        // read path, so the agency can still load the dashboard and recharge.
-        console.warn('[agency] trial subscription seed failed:', trialErr.message);
-      }
+      // Seed trial subscription via Supabase (fire-and-forget, non-fatal for legacy path)
+      this._seedTrialSubscription(agencyCompanyId, 'agency', actor ? actor.id : null).catch((e) => {
+        console.warn('[agency] trial subscription seed failed:', e.message);
+      });
 
       this.audit({
         actorId: actor ? actor.id : null,
@@ -904,39 +934,10 @@ class AgencyService {
       this.recordStatusChange(agencyId, null, AGENCY_STATUS.PENDING, 'Agency created', actor ? actor.id : null);
 
       // Seed trial subscription for local operational compatibility
-      try {
-        const plan = this.db.get(
-          "SELECT id, name FROM subscription_plans ORDER BY rowid LIMIT 1",
-        );
-        const trialDays = 14;
-        const startsAt = now;
-        const expiresAt = new Date(Date.now() + trialDays * 24 * 60 * 60 * 1000).toISOString();
-        this.db.run(
-          `INSERT INTO subscriptions
-             (id, company_id, account_type, plan_id, plan_name, amount_minor,
-              duration_days, starts_at, expires_at, status, payment_status,
-              auto_renew, assigned_by, end_date)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          [
-            generateId('sub'),
-            agencyCompanyId,
-            'agency',
-            plan ? plan.id : null,
-            plan ? plan.name : 'Trial',
-            0,
-            trialDays,
-            startsAt,
-            expiresAt,
-            'ACTIVE',
-            'PAID',
-            0,
-            actor ? actor.id : null,
-            expiresAt.slice(0, 10) + 'T23:59:59.999Z',
-          ],
-        );
-      } catch (trialErr) {
-        console.warn('[agency] trial subscription seed failed:', trialErr.message);
-      }
+      // Seed trial subscription via Supabase (fire-and-forget, non-fatal)
+      this._seedTrialSubscription(agencyCompanyId, 'agency', actor ? actor.id : null).catch((e) => {
+        console.warn('[agency] trial subscription seed failed:', e.message);
+      });
 
       this.audit({
         actorId: actor ? actor.id : null,
@@ -1106,21 +1107,10 @@ class AgencyService {
         ],
       );
       this.recordStatusChange(subAgencyId, null, AGENCY_STATUS.PENDING, 'Sub-agency created', actor ? actor.id : null);
-      try {
-        const plan = this.db.get("SELECT id, name FROM subscription_plans ORDER BY rowid LIMIT 1");
-        const trialDays = 14;
-        const startsAt = now;
-        const expiresAt = new Date(Date.now() + trialDays * 24 * 60 * 60 * 1000).toISOString();
-        this.db.run(
-          `INSERT INTO subscribers (id, company_id, account_type, plan_id, plan_name, amount_minor,
-           duration_days, starts_at, expires_at, status, payment_status, auto_renew, assigned_by, end_date)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          [generateId('sub'), subAgencyCompanyId, 'agency', plan ? plan.id : null, plan ? plan.name : 'Trial', 0,
-           trialDays, startsAt, expiresAt, 'ACTIVE', 'PAID', 0, actor ? actor.id : null, expiresAt.slice(0, 10) + 'T23:59:59.999Z'],
-        );
-      } catch (trialErr) {
-        console.warn('[sub-agency] trial subscription seed failed:', trialErr.message);
-      }
+      // Seed trial subscription via Supabase (fire-and-forget, non-fatal)
+      this._seedTrialSubscription(subAgencyCompanyId, 'sub_agency', actor ? actor.id : null).catch((e) => {
+        console.warn('[sub-agency] trial subscription seed failed:', e.message);
+      });
       this.audit({
         actorId: actor ? actor.id : null,
         companyId: providerCompanyId,

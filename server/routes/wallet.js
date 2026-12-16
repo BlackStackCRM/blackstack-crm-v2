@@ -1,6 +1,5 @@
 const express = require('express');
 const { authMiddleware } = require('../middleware/auth');
-const { getConn } = require('../utils/db');
 const { successResponse } = require('../utils/response');
 const { WalletSubscriptionService } = require('../services/walletSubscription.service');
 const { requirePlatform, MOTHER_COMPANY_PERMISSIONS: P } = require('../middleware/motherCompany');
@@ -34,7 +33,7 @@ router.use(async (req, res, next) => {
     next();
   } catch (e) { next(e); }
 });
-const service = () => new WalletSubscriptionService(getConn());
+const service = () => new WalletSubscriptionService();
 
 const platformGuard = (permission) => (req,res,next) => {
   try {
@@ -43,45 +42,45 @@ const platformGuard = (permission) => (req,res,next) => {
     return next();
   } catch (e) { next(e); }
 };
-router.get('/', platformGuard(P.WALLETS_VIEW), (req,res,next) => {
-  try { res.json(successResponse(service().listWallets(req.user))); } catch (e) { next(e); }
+router.get('/', platformGuard(P.WALLETS_VIEW), async (req,res,next) => {
+  try { res.json(successResponse(await service().listWallets(req.user))); } catch (e) { next(e); }
 });
-router.get('/subscription', (req,res,next) => {
-  try { res.json(successResponse(service().ownSubscription(req.user))); } catch (e) { next(e); }
+router.get('/subscription', async (req,res,next) => {
+  try { res.json(successResponse(await service().ownSubscription(req.user))); } catch (e) { next(e); }
 });
-router.get('/subscription/plans', (req,res,next) => {
-  try { res.json(successResponse({ plans: service().ownPlans(req.user) })); } catch (e) { next(e); }
+router.get('/subscription/plans', async (req,res,next) => {
+  try { res.json(successResponse({ plans: await service().ownPlans(req.user) })); } catch (e) { next(e); }
 });
-router.post('/subscription/plans', platformGuard(P.SUBSCRIPTIONS_MANAGE), (req,res,next) => {
+router.post('/subscription/plans', platformGuard(P.SUBSCRIPTIONS_MANAGE), async (req,res,next) => {
   try {
     const body = snakeToCamel(req.body || {});
-    res.status(201).json(successResponse(service().createPlan(req.user, body)));
+    res.status(201).json(successResponse(await service().createPlan(req.user, body)));
   } catch (e) { next(e); }
 });
-router.post('/subscription/pending', (req,res,next) => {
+router.post('/subscription/pending', async (req,res,next) => {
   try {
     const body = snakeToCamel(req.body || {});
-    res.status(201).json(successResponse(service().createOwnPendingSubscription(req.user, body.planId)));
+    res.status(201).json(successResponse(await service().createOwnPendingSubscription(req.user, body.planId)));
   } catch (e) { next(e); }
 });
-router.post('/subscription/pending/:companyId', platformGuard(P.SUBSCRIPTIONS_MANAGE), (req,res,next) => {
+router.post('/subscription/pending/:companyId', platformGuard(P.SUBSCRIPTIONS_MANAGE), async (req,res,next) => {
   try {
     const body = snakeToCamel(req.body || {});
-    res.status(201).json(successResponse(service().assignSubscription(req.user, req.params.companyId, body)));
+    res.status(201).json(successResponse(await service().assignSubscription(req.user, req.params.companyId, body)));
   } catch (e) { next(e); }
 });
-router.get('/:companyId', platformGuard(P.WALLETS_VIEW), (req,res,next) => {
-  try { res.json(successResponse(service().walletDetails(req.user,req.params.companyId))); } catch (e) { next(e); }
+router.get('/:companyId', platformGuard(P.WALLETS_VIEW), async (req,res,next) => {
+  try { res.json(successResponse(await service().walletDetails(req.user,req.params.companyId))); } catch (e) { next(e); }
 });
-router.post('/credit', platformGuard(P.WALLETS_CREDIT), (req,res,next) => {
+router.post('/credit', platformGuard(P.WALLETS_CREDIT), async (req,res,next) => {
   try {
     const body=snakeToCamel(req.body);
-    const result=service().credit(req.user,body.companyId,body.amount,req.get('Idempotency-Key'),body.description);
+    const result=await service().credit(req.user,body.companyId,body.amount,req.get('Idempotency-Key'),body.description);
     res.status(201).json(successResponse(result));
   } catch (e) { next(e); }
 });
-router.post('/subscription/pay', (req,res,next) => {
-  try { res.json(successResponse(service().payOwnSubscription(req.user))); } catch (e) { next(e); }
+router.post('/subscription/pay', async (req,res,next) => {
+  try { res.json(successResponse(await service().payOwnSubscription(req.user))); } catch (e) { next(e); }
 });
 
 module.exports = router;

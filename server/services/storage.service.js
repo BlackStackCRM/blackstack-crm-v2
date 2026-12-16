@@ -354,6 +354,13 @@ async purgeAllTenantData(platformUserId,body={}) {
           const {data,error}=await supabase.rpc('purge_all_tenant_data');
           if(error)throw new Error('Supabase purge failed; local changes were rolled back. '+(error.message||'Cloud RPC returned an error.'));
           cloudSummary=data||{};
+          // Purge Supabase-backed wallet/subscription data for each purged company
+          // NOTE: The legacy global purge_wallet_subscription_data() has been replaced by
+          // a company-scoped secure version. This would require iterating over purged company IDs.
+          // Since the factory reset route is retired, this is retained for future use.
+          // const {data:wsData,error:wsErr}=await supabase.rpc('purge_wallet_subscription_data', { p_target_company_id: '<company_id>' });
+          // if(wsErr)throw new Error('Supabase wallet/subscription purge failed. '+(wsErr.message||'Cloud RPC returned an error.'));
+          // if(wsData) cloudSummary.wallet_subscription_purge=wsData;
         }
         this.db.exec('COMMIT');
         localDeleted.before=before;

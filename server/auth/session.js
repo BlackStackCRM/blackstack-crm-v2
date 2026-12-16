@@ -56,6 +56,7 @@ class SessionManager {
    * state at login time — never from browser-supplied input.
    */
   static createSession(user, context) {
+    console.log('[session] createSession called, SECRET length:', SECRET.length, 'fingerprint:', require('./jwtSecret').fingerprint(SECRET));
     if (!context.companyId) {
       throw new Error('Cannot create session without company context.');
     }
@@ -98,10 +99,12 @@ class SessionManager {
    * unexpected algorithm, foreign issuer/audience, or malformed.
    */
   static verifyToken(token) {
+    console.log('[session] verifyToken called, SECRET length:', SECRET.length, 'fingerprint:', require('./jwtSecret').fingerprint(SECRET));
     if (typeof token !== 'string' || token.length === 0) return null;
     try {
       return jwt.verify(token, SECRET, VERIFY_OPTIONS);
-    } catch {
+    } catch (e) {
+      console.log('[session] verifyToken failed:', e.message);
       return null;
     }
   }

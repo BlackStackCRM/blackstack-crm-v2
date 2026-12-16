@@ -1,4 +1,4 @@
-/**
+﻿/**
  * ELECTRON MAIN PROCESS — BlackStack CRM
  *
  * Responsibilities:
@@ -14,7 +14,32 @@
 // Electron modules loaded directly (CJS entry: package.json main = electron/main.js).
 // NOTE: do NOT rely on global.electronModules (set by electron/main-entry.mjs, ESM)
 // — that file is NOT executed in the packaged app, which silently exits at startup.
-const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage } = require('electron');
+// Under the real Electron runtime (dev and packaged), require('electron') resolves
+// to the built-in module exposing app/BrowserWindow/etc. Under plain Node it
+// resolves to the npm shim exporting the executable path string.
+let electronModule;
+let electronModuleSource = 'unknown';
+try {
+  // In the real Electron runtime (dev `npx electron .` and packaged app alike)
+  // require('electron') resolves to the built-in module exposing app,
+  // BrowserWindow, etc. When this file is executed under plain Node (e.g. a
+  // misconfigured entry, or running the server standalone) require('electron')
+  // resolves to the npm shim that exports the executable path string — in that
+  // case fall back to global.electronModules (set by main-entry.mjs in dev).
+  const req = require('electron');
+  if (req && typeof req === 'object' && (req.app || req.BrowserWindow || req.ipcMain)) {
+    electronModule = req;
+    electronModuleSource = 'require(electron)';
+  } else {
+    electronModule = global.electronModules || {};
+    electronModuleSource = 'global.electronModules (node fallback)';
+  }
+} catch (e) {
+  electronModule = global.electronModules || {};
+  electronModuleSource = 'catch fallback: ' + e.message;
+}
+
+const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage } = electronModule;
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');

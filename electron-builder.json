@@ -1,0 +1,48 @@
+{
+  "appId": "com.blackstack.crm",
+  "productName": "BlackStack CRM",
+  "directories": {
+    "output": "dist-1.2.18"
+  },
+  "files": [
+    "electron/**",
+    "server/**",
+    "public/**",
+    "package.json"
+  ],
+  "extraResources": [
+    {
+      "from": ".env.release",
+      "to": "blackstack.env"
+    }
+  ],
+  "asar": true,
+  "win": {
+    "target": [
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      }
+    ],
+    "verifyUpdateCodeSignature": false,
+    "icon": "electron/icons/icon.ico"
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "BlackStack CRM",
+    "deleteAppDataOnUninstall": false
+  },
+  "publish": [
+    {
+      "provider": "github",
+      "owner": "BlackStackCRM",
+      "repo": "blackstack-crm-v2",
+      "releaseType": "release",
+      "channel": "stable"
+    }
+  ],
+  "electronVersion": "44.12.2"
+}

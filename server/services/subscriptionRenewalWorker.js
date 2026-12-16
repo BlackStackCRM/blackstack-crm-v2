@@ -1,4 +1,3 @@
-const { getConn } = require('../utils/db');
 const { WalletSubscriptionService } = require('./walletSubscription.service');
 
 let timer = null;
@@ -10,9 +9,9 @@ function startSubscriptionRenewalWorker() {
     if (busy) return;
     busy = true;
     try {
-      const service = new WalletSubscriptionService(getConn());
+      const service = new WalletSubscriptionService();
       await service.renewDue();
-      service.expireDue();
+      await service.expireDue();
     }
     catch (err) { console.error('[subscriptions] Renewal worker pass failed:', err.message); }
     finally { busy = false; }

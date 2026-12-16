@@ -21,6 +21,8 @@ const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..');
 const pkg = require(path.join(ROOT, 'package.json'));
+// Build config moved from package.json "build" to electron-builder.json (v1.2.18).
+const builderConfig = JSON.parse(require('node:fs').readFileSync(path.join(ROOT, 'electron-builder.json'), 'utf8'));
 
 const run = (script, env) => spawnSync(process.execPath, [path.join(ROOT, script)], {
   encoding: 'utf8',
@@ -59,7 +61,7 @@ describe('E-10: production signing gate', () => {
     // `electron:build:win` started failing with
     //   App is not signed and "forceCodeSigning" is set to true
     // That is why the flag must be passed per-invocation by the release script.
-    expect(pkg.build.win && pkg.build.win.forceCodeSigning).toBeUndefined();
+    expect(builderConfig.win && builderConfig.win.forceCodeSigning).toBeUndefined();
     expect(pkg.scripts['electron:build:prod']).toMatch(/forceCodeSigning\s*=\s*true/);
     expect(pkg.scripts['electron:build:win']).not.toMatch(/forceCodeSigning/);
   });

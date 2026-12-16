@@ -336,43 +336,6 @@ async function seed() {
         console.log('[seed] Tax components ensured');
       } catch (e) { console.warn('[seed] tax master seed skipped:', e.message); }
 
-      // ── Subscription seed ──
-      // The subscription middleware 403s EVERY /api write for a company with
-      // no active subscription row — including the admin's 'default' company
-      // (the "Request failed" toast on Post Entry). Seed a long-lived active
-      // subscription so QA writes pass the gate. INSERT OR IGNORE = safe to
-      // re-run, and never touches other companies' rows.
-      try {
-        const nowS = new Date();
-        const endIso = new Date(nowS.getFullYear() + 10, nowS.getMonth(), nowS.getDate(), 23, 59, 59).toISOString();
-        const startIso = nowS.toISOString();
-        // subscriptions.plan_id FKs to subscription_plans.id, plan_name is
-        // NOT NULL, duration_unit is CHECK('day'|'month'|'year'). Reuse an
-        // EXISTING active plan instead of inventing IDs the FK would reject.
-        const plan = conn.prepare(
-          `SELECT id, name, duration_days, duration_unit, account_type FROM subscription_plans
-           WHERE active = 1 ORDER BY CASE account_type WHEN 'customer_tenant' THEN 0 WHEN 'agency' THEN 1 ELSE 2 END LIMIT 1`
-        ).get();
-        if (!plan) throw new Error('no active subscription_plans row to reference');
-        conn.prepare(`INSERT OR IGNORE INTO subscriptions
-          (id, company_id, account_type, plan_id, plan_name, amount_minor, duration_days,
-           starts_at, expires_at, status, payment_status, auto_renew,
-           duration_unit, duration_value, end_date)
-          VALUES ('sub_qa_default', ?, ?, ?, ?, 0, ?,
-                  ?, ?, 'ACTIVE', 'PAID', 1,
-                  ?, ?, ?)`)
-              .run(companyId,
-                   plan.account_type || 'customer_tenant',
-                   plan.id,
-                   plan.name || 'QA Plan',
-                   plan.duration_days || 3650,
-                   startIso, endIso,
-                   plan.duration_unit || 'day',
-                   plan.duration_days || 3650,
-                   endIso);
-        console.log('[seed] Active subscription ensured for company "' + companyId + '" (plan ' + String(plan.name || plan.id).slice(0, 20) + ', until ' + endIso.slice(0, 10) + ')');
-      } catch (e) { console.warn('[seed] subscription seed skipped:', e.message); }
-
       // ── Product hierarchy seed (Stock Group → Category → Brand → Model) ──
       // The Products form REJECTS any model without a complete hierarchy, so
       // seed one full chain. Try/catch per table — older schemas may lack them.

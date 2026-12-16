@@ -1,6 +1,6 @@
 {
   "name": "blackstack-crm-v2",
-  "version": "1.2.16",
+  "version": "1.2.18",
   "description": "BlackStack CRM V2 - Full-stack CRM application",
   "main": "electron/main.js",
   "scripts": {
@@ -48,63 +48,14 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.63.0",
-    "electron": "^44.5.1",
-    "electron-builder": "^26.15.3",
+    "electron": "^44.12.2",
+    "electron-builder": "^26.18.0",
+    "extract-zip": "^2.0.1",
     "nodemon": "^3.1.7",
     "playwright": "^1.63.0",
     "prettier": "^3.3.3",
     "puppeteer": "^25.10.0",
     "vitest": "^2.1.6"
-  },
-  "build": {
-    "appId": "com.blackstack.crm",
-    "productName": "BlackStack CRM",
-    "directories": {
-      "output": "dist-1.2.16"
-    },
-    "files": [
-      "electron/**",
-      "server/**",
-      "public/**",
-      "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": ".env.release",
-        "to": "blackstack.env"
-      }
-    ],
-    "asar": true,
-    "win": {
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "verifyUpdateCodeSignature": false,
-      "icon": "electron/icons/icon.ico"
-    },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "shortcutName": "BlackStack CRM",
-      "deleteAppDataOnUninstall": false
-    },
-    "publish": [
-      {
-        "provider": "github",
-        "owner": "BlackStackCRM",
-        "repo": "blackstack-crm-v2",
-        "releaseType": "prerelease",
-        "channel": "beta"
-      }
-    ],
-    "electronVersion": "44.5.1"
   },
   "engines": {
     "node": ">=18.0.0"

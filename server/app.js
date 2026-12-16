@@ -163,7 +163,7 @@ app.use('/api', (req, res, next) => {
       // subscription check for failed auth — that is already handled.
       return next(authError);
     }
-    return checkSubscriptionStatus(req, res, next);
+    return Promise.resolve(checkSubscriptionStatus(req, res, next)).catch((err) => next(err));
   })).catch((err) => next(err));
 });
 
@@ -475,3 +475,5 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 let _httpServer = null;
 function getHttpServer() { return _httpServer; }
 function setHttpServer(srv) { _httpServer = srv; }
+
+module.exports = { getHttpServer, setHttpServer };

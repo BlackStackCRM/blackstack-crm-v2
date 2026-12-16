@@ -1,4 +1,5 @@
-const { getConn } = require('../utils/db');
+const { getUserAccessToken } = require('../auth/userTokenProvider');
+const { getSupabaseUrl, getAnonKey, supabaseCreateClient } = require('../config/supabase');
 
 const BYPASS_PREFIXES = ['/auth/', '/wallet/'];
 
@@ -19,13 +20,25 @@ function isSubscriptionBypassPath(pathname = '') {
     || BYPASS_PREFIXES.some((prefix) => path.startsWith(prefix));
 }
 
-function createCheckSubscriptionStatus(getDatabase = getConn) {
-  return function checkSubscriptionStatus(req, res, next) {
+function defaultGetSupabaseClient() {
+  // Returns the RLS-scoped client for the caller's own token, or null when
+  // unavailable (fail closed).
+  return (async () => {
+    const token = await getUserAccessToken();
+    if (!token) return null;
+    const url = getSupabaseUrl();
+    const key = getAnonKey();
+    if (!url || !key) return null;
+    return supabaseCreateClient(url, key, {
+      global: { headers: { Authorization: `Bearer ${token}` } },
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+  })();
+}
+
+function createCheckSubscriptionStatus(getClient = defaultGetSupabaseClient) {
+  return async function checkSubscriptionStatus(req, res, next) {
     try {
-      // PHASE 1M: the authorization identity comes ONLY from the validated
-      // Supabase-backed JWT claims (Phase 1G hierarchyRole + companyId). There
-      // is NO local account-table fallback: a token without claims is rejected
-      // before any local DB access.
       const role = req.user && req.user.hierarchyRole;
       if (role === 'platform') return next();
 
@@ -37,28 +50,40 @@ function createCheckSubscriptionStatus(getDatabase = getConn) {
         });
       }
 
-      // The subscriptions row is business data (not authorization); it is read
-      // only after the claim-based identity check above.
-      const db = getDatabase();
+      const client = await getClient();
+      if (!client) {
+        return res.status(403).json({
+          error: 'SUBSCRIPTION_INACTIVE', reason: 'NONE',
+          message: 'Your subscription is not active. Please recharge your wallet immediately to continue using the software.',
+        });
+      }
 
-      const latest = db.get(
-        `SELECT status, COALESCE(end_date, expires_at) AS end_date
-         FROM subscriptions WHERE company_id=?
-         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
-        [companyId]
-      );
-      // Compare UTC timestamps in SQLite. end_date is stored as an ISO UTC
-      // timestamp at 23:59:59Z for date-based plans.
+      const { data: latest, error } = await client
+        .from('subscriptions')
+        .select('status, end_date, expires_at')
+        .eq('company_id', companyId)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (error) {
+        console.error('[subscription] Supabase query error:', error.message);
+        return res.status(403).json({
+          error: 'SUBSCRIPTION_INACTIVE', reason: 'NONE',
+          message: 'Your subscription is not active. Please recharge your wallet immediately to continue using the software.',
+        });
+      }
+
+      const endDate = latest ? (latest.end_date || latest.expires_at) : null;
+      const now = new Date();
       const active = latest && String(latest.status).toUpperCase() === 'ACTIVE'
-        && latest.end_date
-        && db.get("SELECT datetime(?) >= datetime('now') AS valid", [latest.end_date])?.valid === 1;
+        && endDate
+        && new Date(endDate) >= now;
       if (active) return next();
 
       const expired = latest && (String(latest.status).toUpperCase() === 'EXPIRED'
-        || (latest.end_date && db.get("SELECT datetime(?) < datetime('now') AS expired", [latest.end_date])?.expired === 1));
+        || (endDate && new Date(endDate) < now));
 
-      // Issue 1 fix: let a blocked tenant still READ the dashboard summary so
-      // the shell renders and the wallet/recharge screen is reachable.
       if (req.method === 'GET' && BLOCKED_READ_ALLOWED.includes(req.path)) {
         if (diagnosticLoggingEnabled()) {
           console.warn('[subscription] blocked company allowed through for dashboard:', {
@@ -75,7 +100,7 @@ function createCheckSubscriptionStatus(getDatabase = getConn) {
           path: req.path,
           reason: expired ? 'EXPIRED' : 'NONE',
           latestStatus: latest ? latest.status : null,
-          latestEndDate: latest ? latest.end_date : null,
+          latestEndDate: endDate,
         });
       }
       return res.status(403).json({
