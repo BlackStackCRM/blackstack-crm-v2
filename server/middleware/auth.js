@@ -260,24 +260,86 @@ async function authMiddleware(req, res, next) {
 
   // PHASE 1P-J: Enhance session with cloud-based caller resolution for
   // authorization decisions that need agency/company visibility.
-  // This is non-blocking - if cloud resolution fails, we fall back to JWT claims.
+  // PHASE 4 PERF FIX 1: the scope portion (profile identity + visibleAgencyIds
+  // + accessibleCompanyIds/accountInfoMap) is cached PER IDENTITY (scopeCache,
+  // TTL 60 s, keyed on the verified token subject). The validity check above
+  // still runs on EVERY request (fail-closed), so cached scope can never keep
+  // a deactivated user, suspended agency or revoked session alive. Cache hits
+  // skip only the redundant Supabase scope reads.
   try {
-    const caller = await resolveCallerCloud({
-      getUserAccessToken,
-      createAuthedClient: (t) => supabaseCreateClient(getSupabaseUrl(), getAnonKey(), {
-        global: { headers: { Authorization: `Bearer ${t}` } },
-        auth: { persistSession: false, autoRefreshToken: false },
-      }),
-      decodeToken: decodeUnsafe,
-      timeoutMs: 5000,
-      log: console,
+    const scopeCache = require('../auth/scopeCache');
+    const mkAuthed = (t) => supabaseCreateClient(getSupabaseUrl(), getAnonKey(), {
+      global: { headers: { Authorization: `Bearer ${t}` } },
+      auth: { persistSession: false, autoRefreshToken: false },
     });
-    if (caller) {
-      // Merge cloud-resolved data into session for downstream middleware
-      session.walletScope = caller.walletScope;
-      session.visibleAgencyIds = caller.visibleAgencyIds;
-      session.accessibleCompanyIds = caller.accessibleCompanyIds;
-      session.accountInfoMap = caller.accountInfoMap;
+    const tokenProvider = () => getUserAccessToken();
+
+    // 1. Identity: cached cloud profile, else readCloudProfile.
+    let profile = session.supabaseUserId ? scopeCache.get(session.supabaseUserId, 'profile') : null;
+    if (!profile) {
+      const { readCloudProfile } = require('../auth/cloudProfile');
+      const prof = await readCloudProfile({
+        getUserAccessToken: tokenProvider,
+        createAuthedClient: mkAuthed,
+        decodeToken: decodeUnsafe,
+        timeoutMs: 5000,
+        log: console,
+      });
+      if (prof && prof.ok) {
+        profile = prof.profile;
+        if (session.supabaseUserId) scopeCache.set(session.supabaseUserId, 'profile', profile);
+      }
+    }
+
+    // 2. Visibility + scope: cached, else parallel reads.
+    let visibleAgencyIds = session.supabaseUserId ? scopeCache.get(session.supabaseUserId, 'visibleAgencyIds') : null;
+    let accessibleCompanyIds = session.supabaseUserId ? scopeCache.get(session.supabaseUserId, 'accessibleCompanyIds') : null;
+    let accountInfoMap = session.supabaseUserId ? scopeCache.get(session.supabaseUserId, 'accountInfoMap') : null;
+    if (!visibleAgencyIds || !accessibleCompanyIds || !accountInfoMap) {
+      const callerDeps = {
+        getUserAccessToken: tokenProvider,
+        createAuthedClient: mkAuthed,
+        decodeToken: decodeUnsafe,
+        timeoutMs: 5000,
+        log: console,
+      };
+      const { readVisibleAgencyIds } = require('../auth/cloudVisibility');
+      const { readAccessibleCompanyIds, readAccountInfo } = require('../auth/cloudScope');
+      const [visSettled, scopeSettled] = await Promise.allSettled([
+        visibleAgencyIds ? Promise.resolve({ ids: visibleAgencyIds }) : readVisibleAgencyIds(callerDeps),
+        accessibleCompanyIds ? Promise.resolve({ ids: accessibleCompanyIds }) : readAccessibleCompanyIds(callerDeps),
+      ]);
+      const visOk = visSettled.status === 'fulfilled' && visSettled.value && visSettled.value.ok;
+      const scopeOk = scopeSettled.status === 'fulfilled' && scopeSettled.value && scopeSettled.value.ok;
+      if (visOk) {
+        visibleAgencyIds = visSettled.value.ids;
+        if (session.supabaseUserId) scopeCache.set(session.supabaseUserId, 'visibleAgencyIds', visibleAgencyIds);
+      }
+      if (scopeOk) accessibleCompanyIds = scopeSettled.value.ids;
+
+      // accountInfoMap: cached, else enrich — now PARALLEL per company (fixes
+      // audit P2-2: was a sequential for-loop).
+      if (!accountInfoMap && scopeOk && Array.isArray(accessibleCompanyIds)) {
+        const entries = await Promise.all(accessibleCompanyIds.map(async (cid) => {
+          try {
+            const info = await readAccountInfo(callerDeps, cid);
+            return info && info.ok ? [cid, info.account] : null;
+          } catch { return null; }
+        }));
+        accountInfoMap = new Map(entries.filter(Boolean));
+        if (session.supabaseUserId) {
+          scopeCache.set(session.supabaseUserId, 'accessibleCompanyIds', accessibleCompanyIds);
+          scopeCache.set(session.supabaseUserId, 'accountInfoMap', accountInfoMap);
+        }
+      }
+    }
+
+    if (visibleAgencyIds) session.visibleAgencyIds = visibleAgencyIds;
+    if (accessibleCompanyIds) session.accessibleCompanyIds = accessibleCompanyIds;
+    if (accountInfoMap) session.accountInfoMap = accountInfoMap;
+    // walletScope derivation unchanged (Phase 3 isolation contract):
+    if (visibleAgencyIds && accessibleCompanyIds && accountInfoMap) {
+      session.walletScope = { ok: true, visibleAgencyIds: session.visibleAgencyIds, accessibleCompanyIds: session.accessibleCompanyIds, accountInfoMap: session.accountInfoMap };
     }
   } catch (e) {
     // Non-fatal: fall back to JWT claims only

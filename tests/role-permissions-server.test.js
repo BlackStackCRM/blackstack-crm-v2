@@ -22,22 +22,100 @@ const { refreshSessionAuthorization } = require_('../server/middleware/auth');
 describe('permissionsForHierarchyRole', () => {
   it('maps every hierarchy role to its baseline codes', () => {
     expect(permissionsForHierarchyRole('platform')).toEqual(['*']);
-    expect(permissionsForHierarchyRole('agency')).toEqual([
-      'dashboard.view',
-      'notifications.view',
-      'agency_control.subagencies.view',
-      'agency_control.subagencies.create',
-      'agency_control.agencies.manage',
+
+    // PHASE 5 P0/P1: an agency and a sub-agency operate the full CRM, inventory,
+    // accounting and billing surface. Grants widen capability only; data remains
+    // scoped per company/agency by RLS. Platform-only codes stay denied.
+    const agency = permissionsForHierarchyRole('agency');
+    expect(agency).toHaveLength(99);
+    expect(agency).toEqual(expect.arrayContaining([
+      'dashboard.view', 'notifications.view', 'notifications.edit', 'search.view',
+      'users.view', 'settings.view',
+      'agency_control.subagencies.view', 'agency_control.subagencies.create',
+      'agency_control.agencies.manage', 'agency_control.customers.manage',
+      'leads.view', 'leads.create', 'leads.edit', 'leads.delete',
+      'contacts.view', 'contacts.create', 'contacts.edit', 'contacts.delete',
+      'organizations.view', 'organizations.create', 'organizations.edit', 'organizations.delete',
+      'customers.view', 'customers.delete',
+      'deals.view', 'deals.create', 'deals.edit', 'deals.delete',
+      'pipelines.view', 'pipelines.delete',
+      'tasks.view', 'tasks.create', 'tasks.edit', 'tasks.delete',
+      'appointments.view', 'appointments.create', 'appointments.edit', 'appointments.delete',
+      'activities.view', 'activities.create', 'activities.delete',
+      'notes.view', 'notes.create', 'notes.edit', 'notes.delete',
+      'relationships.view', 'relationships.delete',
+      'products.view', 'products.create', 'products.edit', 'products.delete',
+      'inventory.view', 'inventory.create', 'inventory.edit', 'inventory.delete',
+      'accounting.view', 'accounting.create', 'accounting.edit', 'accounting.cancel',
+      'accounting.manage', 'accounting.post', 'accounting.reverse',
+      'coa.manage', 'budget.manage', 'finance.manage',
+      'tax.view', 'tax.create', 'tax.reports',
+      'reports.view', 'reports.export',
+      'customer_bills.view', 'customer_bills.create', 'customer_bills.edit',
+      'customer_bills.delete_draft', 'customer_bills.approve', 'customer_bills.post',
+      'customer_bills.send', 'customer_bills.cancel', 'customer_bills.record_payment',
+      'customer_bills.allocate', 'customer_bills.reconcile',
+      'customer_bills.view_aging', 'customer_bills.view_outstanding',
+      'customer_bills.view_statement', 'customer_bills.view_reports',
+      'customer_bills.export', 'customer_bills.export_reports',
+      'customer_bills.view_credit_note', 'customer_bills.create_credit_note',
+      'customer_bills.cancel_credit_note', 'customer_bills.view_debit_note',
+      'customer_bills.create_debit_note', 'customer_bills.cancel_debit_note',
+      'customer_bills.manage_collections', 'customer_bills.view_collection_dashboard',
+      'customer_bills.view_collections',
+      'workflows.view', 'workflows.manage', 'workflows.execute',
+    ]));
+    expect(agency).not.toContain('settings.manage');
+
+    const subAgency = permissionsForHierarchyRole('sub_agency');
+    expect(subAgency).toHaveLength(94);
+    expect(subAgency).toEqual(expect.arrayContaining([
+      'dashboard.view', 'notifications.view', 'notifications.edit', 'search.view',
       'agency_control.customers.manage',
-    ]);
-    expect(permissionsForHierarchyRole('sub_agency')).toEqual([
-      'dashboard.view',
-      'notifications.view',
-      'agency_control.customers.manage',
-    ]);
+      'leads.view', 'leads.create', 'leads.edit', 'leads.delete',
+      'contacts.view', 'contacts.create', 'contacts.edit', 'contacts.delete',
+      'organizations.view', 'organizations.create', 'organizations.edit', 'organizations.delete',
+      'customers.view', 'customers.delete',
+      'deals.view', 'deals.create', 'deals.edit', 'deals.delete',
+      'pipelines.view', 'pipelines.delete',
+      'tasks.view', 'tasks.create', 'tasks.edit', 'tasks.delete',
+      'appointments.view', 'appointments.create', 'appointments.edit', 'appointments.delete',
+      'activities.view', 'activities.create', 'activities.delete',
+      'notes.view', 'notes.create', 'notes.edit', 'notes.delete',
+      'relationships.view', 'relationships.delete',
+      'products.view', 'products.create', 'products.edit', 'products.delete',
+      'inventory.view', 'inventory.create', 'inventory.edit', 'inventory.delete',
+      'accounting.view', 'accounting.create', 'accounting.edit', 'accounting.cancel',
+      'accounting.manage', 'accounting.post', 'accounting.reverse',
+      'coa.manage', 'budget.manage', 'finance.manage',
+      'tax.view', 'tax.create', 'tax.reports',
+      'reports.view', 'reports.export',
+      'customer_bills.view', 'customer_bills.create', 'customer_bills.edit',
+      'customer_bills.delete_draft', 'customer_bills.approve', 'customer_bills.post',
+      'customer_bills.send', 'customer_bills.cancel', 'customer_bills.record_payment',
+      'customer_bills.allocate', 'customer_bills.reconcile',
+      'customer_bills.view_aging', 'customer_bills.view_outstanding',
+      'customer_bills.view_statement', 'customer_bills.view_reports',
+      'customer_bills.export', 'customer_bills.export_reports',
+      'customer_bills.view_credit_note', 'customer_bills.create_credit_note',
+      'customer_bills.cancel_credit_note', 'customer_bills.view_debit_note',
+      'customer_bills.create_debit_note', 'customer_bills.cancel_debit_note',
+      'customer_bills.manage_collections', 'customer_bills.view_collection_dashboard',
+      'customer_bills.view_collections',
+      'workflows.view', 'workflows.manage', 'workflows.execute',
+    ]));
+    // Sub-agency management and platform-only settings remain withheld.
+    expect(subAgency).not.toContain('agency_control.subagencies.view');
+    expect(subAgency).not.toContain('agency_control.subagencies.create');
+    expect(subAgency).not.toContain('agency_control.agencies.manage');
+    expect(subAgency).not.toContain('settings.manage');
+
     expect(permissionsForHierarchyRole('customer_tenant')).toEqual([
       'dashboard.view',
       'notifications.view',
+      'notifications.edit',
+      'search.view',
+      'settings.view',
     ]);
   });
 
@@ -51,7 +129,7 @@ describe('permissionsForHierarchyRole', () => {
     a.push('hacked');
     const b = permissionsForHierarchyRole('agency');
     expect(b).not.toContain('hacked');
-    expect(b).toHaveLength(6);
+    expect(b).toHaveLength(99);
   });
 
   it('recognises exactly the four hierarchy roles', () => {

@@ -83,7 +83,7 @@ window.PageModules.profile = {
     let agencyContext = null;
     let agencyContextError = '';
     if (['agency', 'sub_agency'].includes(role)) {
-      try { agencyContext = await window.API.get('/agency-control/my-context'); }
+      try { agencyContext = await window.API.get('/agency/my-context'); }
       catch (error) { agencyContextError = error.message || 'Could not load agency information.'; }
     }
     const agencyMarkup = agencyContext || agencyContextError

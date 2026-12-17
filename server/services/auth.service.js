@@ -414,6 +414,9 @@ class AuthService {
     try {
       require('../auth/userTokenProvider').resetCache();
       require('../auth/refreshTokenSink').clearRefreshToken();
+      // PHASE 4 PERF FIX 1: also drop this identity's cached authorization
+      // scope so a logged-out identity can never be served cached scope.
+      require('../auth/scopeCache').invalidate(context.userId || context.supabaseUserId || null);
     } catch { /* non-fatal */ }
     (async () => {
       try {

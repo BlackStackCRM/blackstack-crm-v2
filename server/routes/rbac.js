@@ -49,7 +49,7 @@ router.post('/auth/password/change',
       // (signInWithPassword — this also yields the access token the self-update
       // needs) and write the new password THERE. No local hash is computed or
       // stored; `users.password_hash` is not a credential in this architecture.
-      const { isConfigured, getSupabaseClient } = require('../config/supabase');
+      const { isConfigured, getSupabaseClient, getSupabaseUrl, getAnonKey, supabaseCreateClient } = require('../config/supabase');
       if (!isConfigured()) {
         throw new Error('Cannot change password: the authentication service is not configured on this machine.');
       }
@@ -63,11 +63,32 @@ router.post('/auth/password/change',
         { token: signIn.session.access_token }
       );
       if (updErr) throw new Error('Cloud password update failed: ' + updErr.message);
-      // Clear the cloud must_change_password flag too (same authenticated
-      // session — no admin API required).
-      try {
-        await sb.from('profiles').update({ must_change_password: false }).eq('user_id', signIn.user.id);
-      } catch (e) { console.warn('[rbac] cloud flag clear failed:', e.message); }
+      // FIX (first-login deadlock): the flag MUST be cleared under the caller's
+      // own authenticated session. The bare getSupabaseClient() has no user
+      // JWT attached, so the profiles UPDATE previously failed RLS
+      // (profiles_no_update deny-all) with "new row violates row-level
+      // security policy", the flag never cleared and the app bounced back to
+      // the change-password screen forever. We now re-authenticate AS the user
+      // with the NEW password and issue the self-update under that JWT — the
+      // profiles_self_update policy (migration 132) permits exactly this
+      // must_change_password: true -> false transition on the caller's row.
+      // Failure here is NOT swallowed: without a cleared flag the user stays
+      // locked out, so the client must see the real error.
+      const { data: reauth, error: reauthErr } = await sb.auth.signInWithPassword({ email, password: newPassword });
+      if (reauthErr || !reauth || !reauth.session) {
+        throw new Error('Password updated but the session could not be refreshed: ' + (reauthErr && reauthErr.message));
+      }
+      const profileClient = supabaseCreateClient(getSupabaseUrl(), getAnonKey(), {
+        global: { headers: { Authorization: 'Bearer ' + reauth.session.access_token } },
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { error: flagErr } = await profileClient
+        .from('profiles')
+        .update({ must_change_password: false })
+        .eq('user_id', reauth.user.id);
+      if (flagErr) {
+        throw new Error('Password updated but clearing the first-login flag failed: ' + flagErr.message);
+      }
       // Legacy local mirror flag clear only when a local row exists.
       if (req.user.supabaseUserId === undefined || req.user.supabaseUserId === null) {
         dbi.run('UPDATE users SET must_change_password = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?',

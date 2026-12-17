@@ -8831,6 +8831,60 @@ class AccountingController {
 
       const customers = [];
 
+      // PHASE 4 PERF FIX 4 (audit P3-5): batch the per-customer enrichment
+      // lookups (contact details, credit rules, invoice date aggregates) into
+      // THREE grouped queries keyed by contact_id, instead of 4 queries PER
+      // customer inside the loop. The per-customer outstanding computation
+      // (_getCustomerOutstanding, JE-derived running balance) is unchanged.
+      const contactIds = customerRows.map(r => r.contact_id);
+      const inClauses = contactIds.map(() => '?').join(',');
+      const contactById = new Map(
+        contactIds.length ? this.voucherRepo.conn.all(
+          `SELECT id, first_name, last_name, email, phone FROM contacts WHERE company_id = ? AND id IN (${inClauses})`,
+          [companyId, ...contactIds],
+        ).map(c => [c.id, c]) : [],
+      );
+      const creditRuleByContact = new Map(
+        contactIds.length ? this.costCentreRepo.conn.all(
+          `SELECT * FROM credit_rules WHERE company_id = ? AND contact_id IN (${inClauses})`,
+          [companyId, ...contactIds],
+        ).map(r => [r.contact_id, r]) : [],
+      );
+      const invoiceAggByContact = new Map(
+        contactIds.length ? this.voucherRepo.conn.all(
+          `
+          SELECT v.contact_id,
+                 MIN(v.voucher_date) as first_invoice_date,
+                 MAX(v.voucher_date) as last_invoice_date
+          FROM vouchers v
+          JOIN journal_entries je ON je.voucher_id = v.id AND je.status = 'POSTED'
+          WHERE v.company_id = ? AND v.voucher_type = 'SALES' AND v.status = 'POSTED'
+            AND v.contact_id IN (${inClauses})
+          GROUP BY v.contact_id
+        `,
+          [companyId, ...contactIds],
+        ).map(r => [r.contact_id, r]) : [],
+      );
+      const invoiceRowsByContact = new Map();
+      if (contactIds.length) {
+        for (const r of this.voucherRepo.conn.all(
+          `
+          SELECT v.contact_id, v.voucher_date, v.total_amount as amount
+          FROM vouchers v
+          JOIN journal_entries je ON je.voucher_id = v.id AND je.status = 'POSTED'
+          JOIN journal_entry_lines jel ON jel.journal_entry_id = je.id
+          JOIN accounts a ON a.id = jel.account_id
+          WHERE v.company_id = ? AND v.voucher_type = 'SALES' AND v.status = 'POSTED' AND a.id = 'acc_receivable'
+            AND v.contact_id IN (${inClauses})
+          ORDER BY v.voucher_date
+        `,
+          [companyId, ...contactIds],
+        )) {
+          if (!invoiceRowsByContact.has(r.contact_id)) invoiceRowsByContact.set(r.contact_id, []);
+          invoiceRowsByContact.get(r.contact_id).push(r);
+        }
+      }
+
       for (const { contact_id } of customerRows) {
         const result = this._getCustomerOutstanding(companyId, contact_id, {
           asOfDate,
@@ -8839,42 +8893,16 @@ class AccountingController {
         if (result.transactionCount === 0) continue;
 
         // Get customer details
-        const contact = this.voucherRepo.conn.get(
-          "SELECT id, first_name, last_name, email, phone FROM contacts WHERE id = ? AND company_id = ?",
-          [contact_id, companyId],
-        );
+        const contact = contactById.get(contact_id);
 
         // Get credit rule
-        const creditRule = this.costCentreRepo.conn.get(
-          "SELECT * FROM credit_rules WHERE contact_id = ? AND company_id = ?",
-          [contact_id, companyId],
-        );
+        const creditRule = creditRuleByContact.get(contact_id);
 
-        // Get due dates from sales invoices
-        const dueDates = this.voucherRepo.conn.all(
-          `
-          SELECT MIN(v.voucher_date) as first_invoice_date,
-                 MAX(v.voucher_date) as last_invoice_date
-          FROM vouchers v
-          JOIN journal_entries je ON je.voucher_id = v.id AND je.status = 'POSTED'
-          WHERE v.contact_id = ? AND v.company_id = ? AND v.voucher_type = 'SALES' AND v.status = 'POSTED'
-        `,
-          [contact_id, companyId],
-        );
+        // Get due dates from sales invoices (batched aggregate)
+        const dueDates = [invoiceAggByContact.get(contact_id)].filter(Boolean);
 
-        // Calculate aging based on invoice dates
-        const invoiceDates = this.voucherRepo.conn.all(
-          `
-          SELECT v.voucher_date, v.total_amount as amount
-          FROM vouchers v
-          JOIN journal_entries je ON je.voucher_id = v.id AND je.status = 'POSTED'
-          JOIN journal_entry_lines jel ON jel.journal_entry_id = je.id
-          JOIN accounts a ON a.id = jel.account_id
-          WHERE v.contact_id = ? AND v.company_id = ? AND v.voucher_type = 'SALES' AND v.status = 'POSTED' AND a.id = 'acc_receivable'
-          ORDER BY v.voucher_date
-        `,
-          [contact_id, companyId],
-        );
+        // Calculate aging based on invoice dates (batched rows)
+        const invoiceDates = invoiceRowsByContact.get(contact_id) || [];
 
         let unpaidAmount = result.outstanding;
         let aging = {

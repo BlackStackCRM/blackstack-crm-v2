@@ -569,7 +569,16 @@ class WalletSubscriptionService {
       .limit(1)
       .maybeSingle();
     if (sErr || !sub) throw new NotFoundError('Subscription', companyId);
-    if (sub.status !== 'PENDING') throw new AppError('Subscription is not pending payment.', 'NOT_PENDING', 409);
+    // PHASE 3 UI FIX: the actual unpaid marker is payment_status, not status.
+    // The MC assign flow can leave a subscription status=ACTIVE while the ₹
+    // payment never happened (payment_status PENDING) — that mixed state made
+    // the Wallet page hide the pay button and this endpoint return 409. The
+    // atomic RPC remains the ONLY writer of ACTIVE/PAID, after a successful
+    // debit; we merely widen the eligibility check to the real unpaid marker.
+    const unpaid = sub.status === 'PENDING'
+      || (String(sub.payment_status || '').toUpperCase() === 'PENDING'
+        && !['CANCELLED', 'EXPIRED'].includes(String(sub.status || '').toUpperCase()));
+    if (!unpaid) throw new AppError('Subscription is not pending payment.', 'NOT_PENDING', 409);
 
     const idempKey = `wallet-subscription:${sub.id}:${sub.end_date || sub.expires_at}`;
 

@@ -199,8 +199,17 @@
         settings: rolePermissions.canViewSettings(),
       };
       if (Object.prototype.hasOwnProperty.call(restricted, path) && !restricted[path]) {
-        main.innerHTML = '<div class="max-w-lg mx-auto mt-12 text-center"><h1 class="font-display text-h2">This page is not available for your role.</h1><a class="inline-block mt-4 underline" href="#dashboard">Return to Dashboard</a></div>';
-        if (sidebar) sidebar.setActive('dashboard');
+        renderAccessDenied(main, path);
+        return;
+      }
+      // PHASE 5 P2 (RC3 fix): unified permission-based route guard. Mirrors
+      // the exact permission codes the Sidebar uses, so a route is reachable
+      // if and only if its nav item is visible. Prevents the "broken page"
+      // UX on direct URL access: the user now gets a clean Access Denied
+      // screen instead of a shell whose API calls all 403.
+      const guard = permissionGuardFor(path, rolePermissions);
+      if (guard && !guard()) {
+        renderAccessDenied(main, path);
         return;
       }
     }
@@ -239,6 +248,60 @@
         </div>
       `;
     }
+  }
+
+  // PHASE 5 P2: permission map for module routes. Each entry mirrors the
+  // Sidebar item's permission/anyPermissions exactly (Sidebar.js). Any-of
+  // groups are arrays; single requirements are strings. Routes absent from
+  // this map are either open to every authenticated role (dashboard, profile,
+  // wallet, change-password, error pages) or already covered by `restricted`.
+  const ROUTE_PERMISSIONS = {
+    'mother-company': 'mother_company.view',
+    'leads': 'leads.view',
+    'contacts': 'contacts.view',
+    'organizations': 'organizations.view',
+    'deals': 'deals.view',
+    'tasks': 'tasks.view',
+    'appointments': 'appointments.view',
+    'action-center': ['leads.view', 'deals.view', 'tasks.view'],
+    'customer-bills': 'customer_bills.view',
+    'accounting': 'accounting.view',
+    'invoices': 'accounting.view',
+    'payments': 'accounting.view',
+    'products': 'products.view',
+    'inventory': 'inventory.view',
+    'workflows': 'workflows.view',
+    'reports': 'reports.view',
+    'notes': 'notes.view',
+    'activities': 'activities.view',
+    'search': 'search.view',
+  };
+
+  function permissionGuardFor(path, rolePermissions) {
+    let requirement = ROUTE_PERMISSIONS[path];
+    // Param routes ('leads/:id', 'accounting/journal/:id', ...) resolve by
+    // their base segment(s) so detail URLs get the same guard as the list.
+    if (!requirement && path.includes('/')) {
+      const segments = path.split('/');
+      for (let take = segments.length - 1; take >= 1; take--) {
+        requirement = ROUTE_PERMISSIONS[segments.slice(0, take).join('/')];
+        if (requirement) break;
+      }
+    }
+    if (!requirement) return null;
+    if (Array.isArray(requirement)) {
+      return () => requirement.some((p) => rolePermissions.hasPermission(p));
+    }
+    return () => rolePermissions.hasPermission(requirement);
+  }
+
+  function renderAccessDenied(main, path) {
+    main.innerHTML = '<div class="max-w-lg mx-auto mt-12 text-center">'
+      + '<span class="material-symbols-outlined text-[48px] text-on-surface-variant/40 mb-2">lock</span>'
+      + '<h1 class="font-display text-h2">Access denied</h1>'
+      + '<p class="font-body-sm text-body-sm text-on-surface-variant mt-2">This page is not available for your role.</p>'
+      + '<a class="inline-block mt-4 underline" href="#dashboard">Return to Dashboard</a></div>';
+    if (sidebar) sidebar.setActive('dashboard');
   }
 
   function initRouter() {

@@ -1,14 +1,19 @@
 {
   "appId": "com.blackstack.crm",
   "productName": "BlackStack CRM",
+  "artifactName": "BlackStack-CRM-Setup-${version}.exe",
   "directories": {
-    "output": "dist-1.2.18"
+    "output": "dist-1.2.19"
   },
   "files": [
     "electron/**",
     "server/**",
     "public/**",
-    "package.json"
+    "package.json",
+    "!**/*.db",
+    "!**/*.db-journal",
+    "!**/*.db-wal",
+    "!**/*.db-shm"
   ],
   "extraResources": [
     {

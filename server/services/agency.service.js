@@ -579,33 +579,28 @@ class AgencyService {
       throw new AppError(error.message || 'Supabase administrators query failed', 'SUPABASE_ADMINISTRATORS_QUERY_FAILED', 502);
     }
     
-    // Enrich with profiles and supabase_users
-    const result = await Promise.all((data || []).map(async (row) => {
-      let fullName = null;
-      let email = null;
-      let username = null;
-      
-      // Get profile info
-      const { data: profile } = await supabaseClient
-        .from('profiles')
-        .select('username')
-        .eq('user_id', row.user_id)
-        .limit(1);
-      if (profile && profile[0]) {
-        fullName = profile[0].username;
-        username = profile[0].username;
+    // Enrich with profiles and supabase_users — PHASE 4 PERF FIX 3 (audit P3-2):
+    // batch-fetch profiles + supabase_users with .in('user_id', ids) ONCE and
+    // map in memory. Previously 2 queries PER administrator (2N+1 round-trips).
+    const userIds = Array.from(new Set((data || []).map(r => r.user_id).filter(Boolean)));
+    let profilesById = new Map();
+    let emailsById = new Map();
+    if (userIds.length) {
+      const [profRes, suRes] = await Promise.all([
+        supabaseClient.from('profiles').select('user_id, username').in('user_id', userIds),
+        supabaseClient.from('supabase_users').select('id, email').in('id', userIds),
+      ]);
+      if (profRes.error) {
+        throw new AppError(profRes.error.message || 'Supabase profiles query failed', 'SUPABASE_ADMINISTRATORS_QUERY_FAILED', 502);
       }
-      
-      // Get email from supabase_users
-      const { data: su } = await supabaseClient
-        .from('supabase_users')
-        .select('email')
-        .eq('id', row.user_id)
-        .limit(1);
-      if (su && su[0]) {
-        email = su[0].email;
-      }
-      
+      profilesById = new Map((profRes.data || []).map(p => [p.user_id, p]));
+      emailsById = new Map(((suRes.data || [])).map(s => [s.id, s.email]));
+    }
+    const result = (data || []).map((row) => {
+      const prof = profilesById.get(row.user_id);
+      const fullName = prof ? prof.username : null;
+      const username = prof ? prof.username : null;
+      const email = emailsById.get(row.user_id) || null;
       return {
         id: row.id,
         agency_id: row.agency_id,
@@ -618,7 +613,7 @@ class AgencyService {
         email: email,
         username: username,
       };
-    }));
+    });
     
     return result;
   }

@@ -208,6 +208,20 @@ app.use('/api/datasafety', require('./routes/dataSafety'));
 // password-change endpoint (/api/auth/password/change) is preserved inside
 // routes/rbac.js for the protected change-password flow.
 app.use('/api', require('./routes/rbac'));
+// PHASE 2: agency context for the Profile page (replacement for the retired
+// /api/agency-control/my-context — profile.js called the removed router and
+// every agency user got a 404).
+app.use('/api/agency', require('./routes/agencyContext'));
+// Compat alias: the frontend still references the old path; serve the new
+// handler under it so no stale client breaks. Express router handles the
+// request directly with its own auth middleware.
+app.use('/api/agency-control', (req, res, next) => {
+  if (req.path === '/my-context') {
+    req.url = '/my-context';
+    return require('./routes/agencyContext')(req, res, next);
+  }
+  next();
+});
 app.use('/api/ai', require('./routes/ai'));
 app.use('/api/deletion', require('./routes/deletion'));
 
@@ -418,8 +432,14 @@ runSafeMigrations({ backup: process.env.MIGRATION_BACKUP !== 'false', recoverSta
     listenOnce(PORT, HOST)
       .then((srv) => {
         server = srv;
-        server.keepAliveTimeout = REQUEST_TIMEOUT_MS;
-        server.headersTimeout = REQUEST_TIMEOUT_MS + 5000;
+        // PHASE 4 PERF FIX 6 (audit REL-2): keepAliveTimeout must EXCEED the
+        // client's request timeout (30 s) so Node does not close a keep-alive
+        // socket at exactly the moment the client is still awaiting a response
+        // (sporadic aborts at ~30 s). Node recommendation: keepAlive >
+        // headersTimeout. The per-request budget REQUEST_TIMEOUT_MS is
+        // unchanged — this only governs idle socket reuse.
+        server.keepAliveTimeout = REQUEST_TIMEOUT_MS + 35000; // 65 s
+        server.headersTimeout = REQUEST_TIMEOUT_MS + 36000;   // 66 s
         console.log(`BlackStack CRM V2 API running on http://${HOST || '0.0.0.0'}:${PORT} (v${APP_VERSION})`);
         console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);
       })

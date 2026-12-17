@@ -15,7 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const DIST = path.join(__dirname, '..', 'dist');
+const DIST = process.argv[2] ? path.resolve(process.argv[2]) : path.join(__dirname, '..', 'dist-1.2.19');
 
 function findInstaller() {
   const candidates = fs.readdirSync(DIST)

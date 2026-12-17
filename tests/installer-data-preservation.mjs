@@ -273,10 +273,10 @@ async function main() {
   console.log('PHASE D — Uninstall preservation');
   try {
     await stopServer(handle); handle = null;
-    const pkg = JSON.parse(fs.readFileSync(path.join(PROJ, 'package.json'), 'utf8'));
-    const preserved = pkg.build?.nsis?.deleteAppDataOnUninstall === false;
+const builderConfig = JSON.parse(fs.readFileSync(path.join(PROJ, 'electron-builder.json'), 'utf8'));
+    const preserved = builderConfig.nsis?.deleteAppDataOnUninstall === false;
     if (preserved) pass('uninstall: deleteAppDataOnUninstall=false — user data survives uninstall');
-    else fail('uninstall: deleteAppDataOnUninstall=false', JSON.stringify(pkg.build?.nsis));
+    else fail('uninstall: deleteAppDataOnUninstall=false', JSON.stringify(builderConfig.nsis));
     if (fs.existsSync(dbPath)) pass('uninstall: user-data DB still present after app shutdown');
     else fail('uninstall: user-data DB still present', 'db gone');
   } catch (e) { fail('PHASE D', e.message); }

@@ -11,11 +11,22 @@ class PipelinesController {
   async list(req, res, next) {
     try {
       const items = this.conn.all('SELECT * FROM pipelines WHERE company_id = ? ORDER BY created_at DESC', [req.user.companyId]);
-      const stagesByPipeline = {};
-      for (const p of items) {
-        stagesByPipeline[p.id] = this.conn.all('SELECT * FROM pipeline_stages WHERE company_id = ? ORDER BY stage_order ASC', [req.user.companyId]);
+      // PHASE 4 PERF FIX 5 (audit P3-6): the stages query is company-wide — it
+      // was being re-run inside the per-pipeline loop (identical SQL & params
+      // every iteration). Fetch it ONCE and distribute by each deal's stage →
+      // pipeline mapping from the deals table (pipeline_stages has no
+      // pipeline_id column in this schema).
+      const stageRows = this.conn.all('SELECT * FROM pipeline_stages WHERE company_id = ? ORDER BY stage_order ASC', [req.user.companyId]);
+      const pipelineOfStage = {};
+      for (const d of this.conn.all('SELECT DISTINCT pipeline_id, stage_id FROM deals WHERE company_id = ? AND pipeline_id IS NOT NULL', [req.user.companyId])) {
+        pipelineOfStage[d.stage_id] = d.pipeline_id;
       }
-      res.json(successResponse(items.map(p => ({ ...p, stages: stagesByPipeline[p.id] }))));
+      const stagesByPipeline = {};
+      for (const s of stageRows) {
+        const pid = pipelineOfStage[s.id];
+        if (pid) (stagesByPipeline[pid] = stagesByPipeline[pid] || []).push(s);
+      }
+      res.json(successResponse(items.map(p => ({ ...p, stages: stagesByPipeline[p.id] || [] }))));
     } catch (err) { next(err); }
   }
 

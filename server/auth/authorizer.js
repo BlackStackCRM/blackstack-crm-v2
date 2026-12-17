@@ -2,10 +2,14 @@ const PERMISSIONS = new Set([
   'contacts.view', 'contacts.create', 'contacts.edit', 'contacts.delete',
   'organizations.view', 'organizations.create', 'organizations.edit', 'organizations.delete',
   'deals.view', 'deals.create', 'deals.edit', 'deals.delete',
-  'leads.view', 'leads.delete', 'customers.view', 'customers.delete',
-  'notes.view', 'notes.delete', 'pipelines.view', 'pipelines.delete',
+  // PHASE 5 P1 (RC6 fix): leads/appointments/notes create+edit verbs are
+  // enforced by their routes; they were missing from this catalog.
+  'leads.view', 'leads.create', 'leads.edit', 'leads.delete',
+  'customers.view', 'customers.delete',
+  'notes.view', 'notes.create', 'notes.edit', 'notes.delete',
+  'pipelines.view', 'pipelines.delete',
   'relationships.view', 'relationships.delete',
-  'appointments.view', 'appointments.delete',
+  'appointments.view', 'appointments.create', 'appointments.edit', 'appointments.delete',
   'invoices.view', 'invoices.create', 'invoices.edit', 'invoices.delete',
   'payments.view', 'payments.create', 'payments.refund',
   'products.view', 'products.create', 'products.edit', 'products.delete',
@@ -58,6 +62,10 @@ const PERMISSIONS = new Set([
   // catalog entirely, so assertPermission rejected it for EVERY user — not
   // just hierarchy accounts — with "Permission denied: dashboard.view".)
   'dashboard.view',
+  // PHASE 5 P1 (RC2/RC6 fix): enforced by routes/notifications.js and
+  // routes/search.js but previously absent from this catalog.
+  'notifications.edit',
+  'search.view',
 ]);
 
 class Authorizer {

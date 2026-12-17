@@ -1,0 +1,22 @@
+��
+> blackstack-crm-v2@1.2.19 electron:build:win
+> electron-builder --win nsis --publish never
+
+  "  electron-builder  version=26.18.0 os=10.0.26300
+  "  loaded configuration  file=D:\Work\Projects\blackstack\CB CRM V2\blackstack-crm-v2\electron-builder.json
+  "  author is missed in the package.json  appPackageFile=D:\Work\Projects\blackstack\CB CRM V2\blackstack-crm-v2\package.json
+  "  executing @electron/rebuild  electronVersion=44.12.2 arch=x64 buildFromSource=false workspaceRoot=D:\Work\Projects\blackstack\CB CRM V2\blackstack-crm-v2 projectDir=./ appDir=./
+  "  installing native dependencies  arch=x64
+  "  completed installing native dependencies
+  "  packaging       platform=win32 arch=x64 electron=44.12.2 appOutDir=dist-1.2.19\win-unpacked
+  "  downloaded      label=electron progress=100%
+  "  downloaded electron zip extracted successfully  output=D:\Work\Projects\blackstack\CB CRM V2\blackstack-crm-v2\dist-1.2.19\win-unpacked
+  "  searching for node modules  pm=npm searchDir=D:\Work\Projects\blackstack\CB CRM V2\blackstack-crm-v2
+  "  duplicate dependency references  dependencies=["express@4.22.3","http-errors@2.0.1","on-finished@2.4.2","qs@6.16.3","http-errors@2.0.1","iconv-lite@0.4.24","type-is@1.6.18","on-finished@2.4.2","get-intrinsic@1.3.0","call-bind-apply-helpers@1.0.2","call-bind-apply-helpers@1.0.2","es-object-atoms@1.1.2","call-bound@1.0.4","get-intrinsic@1.3.0","side-channel-map@1.0.1","http-errors@2.0.1","on-finished@2.4.2","send@0.19.2","mime-types@2.1.35","on-finished@2.4.2"]
+  "  updating asar integrity executable resource  executablePath=dist-1.2.19\win-unpacked\BlackStack CRM.exe
+  "  no code signing certificate configured, signing is skipped  path=dist-1.2.19\win-unpacked\BlackStack CRM.exe
+  "  building        target=nsis file=dist-1.2.19\BlackStack-CRM-Setup-1.2.19.exe archs=x64 oneClick=false perMachine=false
+  "  no code signing certificate configured, signing is skipped  path=C:\Users\BLACKS~1\AppData\Local\Temp\t-FPg1sw\elevate-staging-1\resources\elevate.exe
+  "  no code signing certificate configured, signing is skipped  path=dist-1.2.19\BlackStack-CRM-Setup-1.2.19.__uninstaller.exe
+  "  no code signing certificate configured, signing is skipped  path=dist-1.2.19\BlackStack-CRM-Setup-1.2.19.exe
+  "  building block map  blockMapFile=dist-1.2.19\BlackStack-CRM-Setup-1.2.19.exe.blockmap

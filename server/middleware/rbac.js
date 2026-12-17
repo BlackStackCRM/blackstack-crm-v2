@@ -17,34 +17,23 @@ function requirePermission(permissionCode) {
     // has been retired with the old hierarchy. The users.*/settings.manage
     // administrative boundary below is preserved.
     if (permissionCode.startsWith('users.') || permissionCode === 'settings.manage') {
-      let caller = null;
-      
-      // Cloud-based resolution only (uses Supabase RLS) — no local fallback
-      if (req.user.hierarchyRole !== undefined && req.user.hierarchyRole !== null) {
-        try {
-          caller = await resolveCallerCloud({
-            getUserAccessToken,
-            createAuthedClient: (t) => supabaseCreateClient(getSupabaseUrl(), getAnonKey(), {
-              global: { headers: { Authorization: `Bearer ${t}` } },
-              auth: { persistSession: false, autoRefreshToken: false },
-            }),
-            decodeToken: decodeUnsafe,
-            timeoutMs: 5000,
-            log: console,
-          });
-        } catch (e) {
-          console.warn('[rbac] cloud caller resolution failed:', e.message);
-        }
-      }
-      
-      if (!caller) {
-        throw new AuthorizationError('Supabase authorization unavailable');
-      }
-      
+      // PHASE 2 FIX (Users page 301s hang): the previous implementation called
+      // resolveCallerCloud() here — the FULL wallet-scope chain (profile +
+      // visible_agency_ids + visible_company_ids + per-company N+1 reads).
+      // For an agency user whose readable company set resolves through the
+      // shared 'default' company this chain could take minutes, which made
+      // GET /api/users never respond inside the client's 30s timeout. The role
+      // boundary check only needs the CALLER'S ROLE, which is already proven:
+      // the JWT hierarchyRole claim was verified against the live Supabase
+      // profile by authMiddleware on EVERY request (assertUserStillValid +
+      // refreshSessionAuthorization run before this middleware). Re-deriving
+      // it from the token claim is therefore NOT a privilege escalation — the
+      // claim cannot be present without having passed the cloud check.
       const allowedRoles = permissionCode === 'settings.manage'
         ? ['platform', 'agency', 'customer_tenant']
         : ['platform', 'agency'];
-      if (!caller || !allowedRoles.includes(caller.role)) {
+      const callerRole = req.user.hierarchyRole;
+      if (!callerRole || !allowedRoles.includes(callerRole)) {
         throw new AuthorizationError('This administrative feature is not available for your role');
       }
     }

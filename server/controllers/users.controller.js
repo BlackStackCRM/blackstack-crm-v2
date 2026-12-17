@@ -4,6 +4,55 @@ const { PasswordService } = require('../auth/password');
 const { NotFoundError, ValidationError, AuthorizationError } = require('../utils/errors');
 const { successResponse, paginatedResponse } = require('../utils/response');
 const { getPagination } = require('../utils/helpers');
+const { getUserAccessToken } = require('../auth/userTokenProvider');
+const { decodeUnsafe } = require('../auth/cloudSession');
+const { getSupabaseUrl, getAnonKey, supabaseCreateClient } = require('../config/supabase');
+
+/**
+ * CLOUD-BACKED USER LIST (Phase 2).
+ *
+ * WHY: hierarchy accounts (agency / sub_agency / customer_tenant) have NO
+ * meaningful local `users` mirror — the login flow never creates local rows
+ * for them (cloudToLocalSync: "no local mirror writes"). Listing the SQLite
+ * table for an agency returned its own orphan row at best, and cannot ever
+ * show the agency's actual people. The authoritative roster lives in
+ * Supabase: profiles × agencies subtree under the caller's OWN RLS token.
+ * platform users keep the legacy local listing (the local admin mirror is
+ * maintained for the Mother Company bootstrap).
+ */
+async function listCloudUsers({ requester, search, status, role, agencyIds, limit, offset }) {
+  const token = await getUserAccessToken();
+  if (!token) throw new AuthorizationError('Supabase session token unavailable.');
+  const client = supabaseCreateClient(getSupabaseUrl(), getAnonKey(), {
+    global: { headers: { Authorization: `Bearer ${token}` } },
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+
+  let query = client.from('profiles')
+    .select('user_id, username, role, agency_id, is_active, created_at', { count: 'exact' })
+    .in('agency_id', agencyIds)
+    .order('created_at', { ascending: false })
+    .range(offset, offset + limit - 1);
+  if (role) query = query.eq('role', String(role).toLowerCase());
+  if (status) query = query.eq('is_active', String(status).toUpperCase() === 'ACTIVE');
+  if (search) query = query.ilike('username', `%${search}%`);
+  const { data, error, count } = await query;
+  if (error) throw new Error('Cloud user list failed: ' + error.message);
+  const { data: emails } = await client.from('supabase_users').select('id, email').in('id', (data || []).map(u => u.user_id));
+  const emailById = new Map((emails || []).map(e => [e.id, e.email]));
+  const items = (data || []).map(p => ({
+    id: p.user_id,
+    email: emailById.get(p.user_id) || '',
+    full_name: p.username || '',
+    role: String(p.role || '').toUpperCase(),
+    status: (p.is_active === false || p.is_active === 0) ? 'INACTIVE' : 'ACTIVE',
+    last_login_at: null,
+    created_at: p.created_at,
+    updated_at: null,
+    agencyId: p.agency_id,
+  }));
+  return { items, total: count || items.length };
+}
 
 class UsersController {
   constructor() {
@@ -25,12 +74,25 @@ class UsersController {
       const { limit, offset, page } = getPagination(req);
       const { search, status, role } = req.query;
 
+      // PHASE 2: hierarchy accounts read the roster from Supabase (RLS-scoped
+      // subtree); platform keeps the local mirror listing.
+      if (['agency', 'sub_agency', 'customer_tenant'].includes(req.user.hierarchyRole)) {
+        const agencyIds = Array.isArray(req.user.visibleAgencyIds) && req.user.visibleAgencyIds.length
+          ? req.user.visibleAgencyIds
+          : (req.user.agencyId ? [req.user.agencyId] : []);
+        if (!agencyIds.length) return res.json(paginatedResponse([], 0, page, limit));
+        const { items, total } = await listCloudUsers({
+          requester: req.user, search, status, role, agencyIds, limit, offset,
+        });
+        return res.json(paginatedResponse(items, total, page, limit));
+      }
+
       const where = [];
       const params = [];
       where.push('company_id = ?');
       params.push(req.user.companyId);
       if (search) { where.push('(email LIKE ? OR full_name LIKE ?)'); const s = `%${search}%`; params.push(s, s); }
-      if (status) { where.push('status = ?'); params.push(status); }
+      if (status) { where.push('status = ?'); params.push(String(status).toUpperCase()); }
       if (role) { where.push('role = ?'); params.push(role); }
       const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
@@ -112,6 +174,12 @@ class UsersController {
       }
       const now = new Date().toISOString();
       this.conn.run(`UPDATE users SET status = ?, updated_at = ? WHERE id = ? AND company_id = ?`, ['INACTIVE', now, req.params.id, req.user.companyId]);
+      // PHASE 4 PERF FIX 1: invalidate cached scope for the deactivated account
+      // so no in-flight/TTL-cached authorization survives a deactivation.
+      try {
+        const target = this.conn.get('SELECT supabase_user_id FROM users WHERE id = ? AND company_id = ?', [req.params.id, req.user.companyId]);
+        require('../auth/scopeCache').invalidate(target && target.supabase_user_id);
+      } catch { /* non-fatal */ }
       res.json(successResponse({ id: req.params.id, deactivated: true }));
     } catch (err) { next(err); }
   }
