@@ -29,6 +29,7 @@ const { getConn } = require('../utils/db');
 const { ValidationError, AppError, NotFoundError, AuthorizationError } = require('../utils/errors');
 const { resolveCaller } = require('../services/rbac.service');
 const { PasswordService } = require('../auth/password');
+const { filterAgenciesForList } = require('../utils/agencyListFilter');
 
 const router = express.Router();
 
@@ -42,9 +43,31 @@ router.use((req, res, next) => {
 const svc = () => new AgencyService(getConn());
 
 // Get a Supabase service role client for Mother Company operations (bypasses RLS).
+// Returns null in desktop builds where the service-role key is not available.
 function getMotherCompanyClient() {
   const { getServiceRoleClient } = require('../config/supabase');
   return getServiceRoleClient();
+}
+
+// Get a Supabase client for Mother Company read operations.
+// In server/CI builds, uses the service role key (bypasses RLS).
+// In desktop builds, falls back to a user-scoped client with the caller's JWT
+// (RLS applies — platform operators see all agencies under their provider company).
+async function getMotherCompanySupabaseClient(req) {
+  const serviceClient = getMotherCompanyClient();
+  if (serviceClient) return serviceClient;
+  // Desktop build: service role not available. Build a user-scoped client.
+  const { getSupabaseUrl, getAnonKey } = require('../config/supabase');
+  const { getUserAccessToken } = require('../auth/userTokenProvider');
+  const token = await getUserAccessToken();
+  if (token) {
+    const { createClient } = require('@supabase/supabase-js');
+    return createClient(getSupabaseUrl(), getAnonKey(), {
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: { headers: { Authorization: `Bearer ${token}` } },
+    });
+  }
+  return null;
 }
 
 // Live authorization revalidation against the LOCAL SQLite DB (the authority for
@@ -113,20 +136,215 @@ router.get('/agencies',
       };
       // Supabase is the ONLY authoritative source for agency accounts.
       // No local fallback, no merge — if Supabase fails, the error is propagated.
-      const isRoot = (a) => !String(a.agency_code || a.agencyCode || '').startsWith('SUB-');
+      // Hierarchy is determined solely by parent_agency_id, never by agency_code.
+      // Default (Distribution Agencies list) returns root agencies only.
+      // includeSubagencies=true returns all agencies (with parent_agency_id) for
+      // parent selectors that need to offer sub-agencies as customers' parents.
       const result = await service.listFromSupabase(commonOpts);
-      const agencies = (result.agencies || []).filter(isRoot);
+      const agencies = filterAgenciesForList(result.agencies, req.query.include_subagencies);
       res.json(successResponse({ agencies, total: agencies.length }));
     } catch (err) {
       next(err);
     }
   });
 
+// ── Account-type counts (tab badges) ─────────────────────────────────────────
+// Returns counts for Distribution Agencies, Sub-Agencies and Customer/Tenants
+// so the frontend can render tab badges without loading full lists.
+
+router.get('/account-types',
+  requireAnyMotherCompanyPermission(),
+  async (req, res, next) => {
+    try {
+      const service = svc();
+      const mcClient = await getMotherCompanySupabaseClient(req);
+      if (!mcClient) throw new AppError('Supabase client unavailable', 'SUPABASE_CLIENT_UNAVAILABLE', 503);
+      const providerCompanyId = req.user.companyId;
+
+      // Distribution Agencies: agencies with no parent (non-archived only, to match listing)
+      const daCountRes = await mcClient
+        .from('agencies')
+        .select('id', { count: 'exact' })
+        .eq('provider_company_id', providerCompanyId)
+        .is('parent_agency_id', null)
+        .is('archived_at', null)
+        .limit(0);
+      if (daCountRes.error) throw new AppError(daCountRes.error.message || 'DA count query failed', 'DA_COUNT_FAILED', 502);
+
+      // Sub-Agencies: agencies with a parent (non-archived only, to match listing)
+      const saCountRes = await mcClient
+        .from('agencies')
+        .select('id', { count: 'exact' })
+        .eq('provider_company_id', providerCompanyId)
+        .not('parent_agency_id', 'is', null)
+        .is('archived_at', null)
+        .limit(0);
+      if (saCountRes.error) throw new AppError(saCountRes.error.message || 'SA count query failed', 'SA_COUNT_FAILED', 502);
+
+      // Customer/Tenants: companies with a customer_tenant_agencies mapping.
+      // Mother Company (companies.id = 'default') is the root company and must
+      // never appear as a customer/tenant.
+      const ctCountRes = await mcClient
+        .from('customer_tenant_agencies')
+        .select('company_id', { count: 'exact' })
+        .eq('provider_company_id', providerCompanyId)
+        .neq('company_id', 'default')
+        .limit(0);
+      if (ctCountRes.error) throw new AppError(ctCountRes.error.message || 'CT count query failed', 'CT_COUNT_FAILED', 502);
+
+      res.json(successResponse({
+        distributionAgencies: daCountRes.count || 0,
+        subAgencies: saCountRes.count || 0,
+        customerTenants: ctCountRes.count || 0,
+      }));
+    } catch (err) { next(err); }
+  });
+
+// ── Per-type account listing ─────────────────────────────────────────────────
+// type=distribution_agency | sub_agency | customer_tenant
+// Each type gets independent search, status filter and pagination.
+
+router.get('/accounts',
+  requireAnyMotherCompanyPermission(),
+  async (req, res, next) => {
+    try {
+      const service = svc();
+      const mcClient = await getMotherCompanySupabaseClient(req);
+      if (!mcClient) throw new AppError('Supabase client unavailable', 'SUPABASE_CLIENT_UNAVAILABLE', 503);
+      const commonOpts = {
+        providerCompanyId: req.user.companyId,
+        search: req.query.search,
+        status: req.query.status,
+        isActive: req.query.isActive,
+        limit: req.query.limit,
+        offset: req.query.offset,
+        client: mcClient,
+      };
+
+      const type = req.query.type;
+
+      if (type === 'sub_agency') {
+        commonOpts.parentAgencyIdFilter = 'child';
+        const result = await service.listFromSupabase(commonOpts);
+        res.json(successResponse({
+          accounts: result.agencies.map((a) => ({
+            id: a.id,
+            code: a.agency_code,
+            name: a.name,
+            contactName: a.contact_name,
+            contactEmail: a.contact_email,
+            contactPhone: a.contact_phone,
+            city: a.city,
+            status: a.status,
+            createdAt: a.created_at,
+            parentAgencyId: a.parent_agency_id,
+            type: 'sub_agency',
+          })),
+          total: result.total,
+        }));
+      } else if (type === 'customer_tenant') {
+        // Customer/Tenants: companies joined with customer_tenant_agencies
+        const lim = Math.min(Number(req.query.limit) || 50, 200);
+        const off = Math.max(Number(req.query.offset) || 0, 0);
+
+        let countQ = mcClient
+          .from('customer_tenant_agencies')
+          .select('company_id', { count: 'exact' })
+          .eq('provider_company_id', req.user.companyId)
+          .neq('company_id', 'default')
+          .limit(0);
+
+        let q = mcClient
+          .from('companies')
+          .select(`
+            id, name, status, created_at, updated_at,
+            customer_tenant_agencies!customer_tenant_agencies_company_id_fkey(agency_id, provider_company_id, assigned_at)
+          `)
+          .eq('customer_tenant_agencies.provider_company_id', req.user.companyId)
+          .neq('id', 'default')
+          .order('created_at', { ascending: false })
+          .range(off, off + lim - 1);
+
+        if (req.query.search) {
+          const ilike = `%${req.query.search}%`;
+          countQ = countQ.or(`name.ilike.${ilike}`);
+          q = q.or(`name.ilike.${ilike}`);
+        }
+        if (req.query.status) {
+          countQ = countQ.eq('status', req.query.status);
+          q = q.eq('status', req.query.status);
+        }
+
+        const countRes = await countQ;
+        if (countRes.error) throw new AppError(countRes.error.message || 'CT count query failed', 'CT_COUNT_FAILED', 502);
+        const total = countRes.count || 0;
+
+        const { data, error } = await q;
+        if (error) throw new AppError(error.message || 'CT query failed', 'CT_QUERY_FAILED', 502);
+        const agencyIds = Array.from(new Set((data || []).map(r => r.customer_tenant_agencies?.[0]?.agency_id).filter(Boolean)));
+        let agencyNames = new Map();
+        if (agencyIds.length) {
+          const { data: agencyData } = await mcClient
+            .from('agencies')
+            .select('id, agency_code, name')
+            .in('id', agencyIds);
+          if (agencyData) {
+            agencyData.forEach((a) => agencyNames.set(a.id, { code: a.agency_code, name: a.name }));
+          }
+        }
+
+        const accounts = (data || []).map((c) => {
+          const cta = c.customer_tenant_agencies?.[0] || {};
+          const agencyInfo = cta.agency_id ? agencyNames.get(cta.agency_id) : null;
+          return {
+            id: c.id,
+            code: c.id.slice(-8).toUpperCase(),
+            name: c.name,
+            contactName: null,
+            contactEmail: null,
+            contactPhone: null,
+            city: null,
+            status: c.status,
+            createdAt: c.created_at,
+            parentAgencyId: cta.agency_id || null,
+            parentAgencyCode: agencyInfo ? agencyInfo.code : null,
+            parentAgencyName: agencyInfo ? agencyInfo.name : null,
+            parentType: cta.agency_id ? 'agency' : 'mother_company',
+            type: 'customer_tenant',
+          };
+        });
+
+        res.json(successResponse({ accounts, total }));
+      } else {
+        // Default: Distribution Agencies only (parent_agency_id IS NULL)
+        commonOpts.parentAgencyIdFilter = 'root';
+        const result = await service.listFromSupabase(commonOpts);
+        res.json(successResponse({
+          accounts: result.agencies.map((a) => ({
+            id: a.id,
+            code: a.agency_code,
+            name: a.name,
+            contactName: a.contact_name,
+            contactEmail: a.contact_email,
+            contactPhone: a.contact_phone,
+            city: a.city,
+            status: a.status,
+            createdAt: a.created_at,
+            parentAgencyId: a.parent_agency_id,
+            type: 'distribution_agency',
+          })),
+          total: result.total,
+        }));
+      }
+    } catch (err) { next(err); }
+  });
+
 router.get('/agencies/:id',
   requireMotherCompany(P.AGENCIES_VIEW),
   async (req, res, next) => {
     const service = svc();
-    const mcClient = getMotherCompanyClient();
+    const mcClient = await getMotherCompanySupabaseClient(req);
+    if (!mcClient) throw new AppError('Supabase client unavailable', 'SUPABASE_CLIENT_UNAVAILABLE', 503);
     // Supabase is the ONLY authoritative source. No local fallback.
     const agency = await service.getByIdFromSupabase(req.params.id, mcClient);
     // Fetch administrators and status history from Supabase using the cloud agency UUID.
@@ -222,20 +440,103 @@ router.post('/agencies/:id/sub-agencies',
 //   - mother_company: customer directly under the MC provider (no agency)
 //   - distribution_agency: customer linked to the :id agency (must be a DA)
 //   - sub_agency: customer linked to :id (sub-agency) AND its owning DA
+//
+// Also provisions a Supabase Auth user + profile for the customer tenant login.
 
-router.post('/mother-company/customer-tenants',
+router.post('/customer-tenants',
   requireMotherCompany(P.AGENCIES_CUSTOMERS),
   async (req, res, next) => {
     try {
-      const service = svc();
-      const customer = await service.createCustomerTenantSupabaseFirst({
-        parentType: 'mother_company',
-        payload: req.body || {},
-        actor: req.user,
+      const provision = require('../services/agency-admin-provision');
+      const useProvisioning = provision.isProvisioningConfigured();
+      const { getUserAccessToken } = require('../auth/userTokenProvider');
+
+      const { email, password, full_name, name, ...restPayload } = req.body || {};
+      if (!email || !password) {
+        throw new AppError('Email and password are required for customer tenant provisioning.', 'VALIDATION_ERROR', 400);
+      }
+
+      const cloudCallerJwt = useProvisioning ? await getUserAccessToken() : null;
+      if (useProvisioning && !cloudCallerJwt) {
+        throw new AppError('Cannot provision customer tenant: no cloud session for the provisioning service.', 'PROVISION_NO_CLOUD_SESSION', 502);
+      }
+
+      const callerJwt = cloudCallerJwt ? `Bearer ${cloudCallerJwt}` : req.headers.authorization;
+      const provisionResult = await provision.provisionCustomerAuthUser({
+        email,
+        password,
+        parentAgencyId: null, // MC-direct customer
         providerCompanyId: req.user.companyId,
-        req,
+        callerJwt,
+        fullName: full_name,
+        username: email.split('@')[0],
+        customerName: name,
       });
-      res.status(201).json(successResponse({ customer }, 201));
+
+      res.status(201).json(successResponse({
+        customer: {
+          id: provisionResult.account?.id || provisionResult.user?.id,
+          email: provisionResult.user?.email,
+          name: name || full_name || email.split('@')[0],
+          parentType: 'mother_company',
+          agencyId: null,
+          providerCompanyId: req.user.companyId,
+          status: 'ACTIVE',
+        },
+        authUser: provisionResult.user,
+        created: provisionResult.created,
+      }, 201));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+// ── Customer tenant detail (by company ID) ──────────────────────────────────
+
+router.get('/customer-tenants/:id',
+  requireMotherCompany(P.AGENCIES_VIEW),
+  async (req, res, next) => {
+    try {
+      const mcClient = await getMotherCompanySupabaseClient(req);
+      if (!mcClient) throw new AppError('Supabase client unavailable', 'SUPABASE_CLIENT_UNAVAILABLE', 503);
+      const { data, error } = await mcClient
+        .from('companies')
+        .select('id, name, status, created_at, updated_at')
+        .eq('id', req.params.id)
+        .neq('id', 'default')
+        .limit(1);
+      if (error) throw new AppError(error.message || 'Customer tenant query failed', 'CT_QUERY_FAILED', 502);
+      if (!data || !data[0]) throw new AppError('Customer/Tenant not found', 'NOT_FOUND', 404);
+      const c = data[0];
+      const cta = c.customer_tenant_agencies?.[0] || {};
+
+      let agencyInfo = null;
+      if (cta.agency_id) {
+        const { data: agencyData } = await mcClient
+          .from('agencies')
+          .select('id, agency_code, name')
+          .eq('id', cta.agency_id)
+          .limit(1);
+        if (agencyData && agencyData[0]) {
+          agencyInfo = { code: agencyData[0].agency_code, name: agencyData[0].name };
+        }
+      }
+
+      res.json(successResponse({
+        customer: {
+          id: c.id,
+          code: c.id.slice(-8).toUpperCase(),
+          name: c.name,
+          status: c.status,
+          createdAt: c.created_at,
+          updatedAt: c.updated_at,
+          parentAgencyId: cta.agency_id || null,
+          parentAgencyCode: agencyInfo ? agencyInfo.code : null,
+          parentAgencyName: agencyInfo ? agencyInfo.name : null,
+          parentType: cta.agency_id ? 'agency' : 'mother_company',
+          type: 'customer_tenant',
+        }
+      }));
     } catch (err) {
       next(err);
     }
@@ -245,16 +546,63 @@ router.post('/agencies/:id/customer-tenants',
   requireMotherCompany(P.AGENCIES_CUSTOMERS),
   async (req, res, next) => {
     try {
+      const provision = require('../services/agency-admin-provision');
+      const useProvisioning = provision.isProvisioningConfigured();
+      const { getUserAccessToken } = require('../auth/userTokenProvider');
+
+      const { email, password, full_name, name, parent_type, ...restPayload } = req.body || {};
+      if (!email || !password) {
+        throw new AppError('Email and password are required for customer tenant provisioning.', 'VALIDATION_ERROR', 400);
+      }
+
+      // Resolve the agency to get its cloud UUID for parent_agency_id
       const service = svc();
-      const customer = await service.createCustomerTenantSupabaseFirst({
-        parentType: (req.body && req.body.parent_type) || 'distribution_agency',
-        agencyId: req.params.id,
-        payload: req.body || {},
-        actor: req.user,
+      let cloudAgencyId = req.params.id;
+      const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      if (!uuidRe.test(req.params.id)) {
+        const { getSupabaseClient } = require('../config/supabase');
+        const sb = getSupabaseClient();
+        const { data, error } = await sb
+          .from('agencies')
+          .select('id')
+          .eq('agency_code', req.params.id)
+          .limit(1);
+        if (error) throw new AppError(error.message || 'Supabase agency lookup failed', 'SUPABASE_AGENCY_LOOKUP_FAILED', 502);
+        if (!data || !data[0]) throw new AppError('Agency not found', 'NOT_FOUND', 404);
+        cloudAgencyId = data[0].id;
+      }
+
+      const cloudCallerJwt = useProvisioning ? await getUserAccessToken() : null;
+      if (useProvisioning && !cloudCallerJwt) {
+        throw new AppError('Cannot provision customer tenant: no cloud session for the provisioning service.', 'PROVISION_NO_CLOUD_SESSION', 502);
+      }
+
+      const callerJwt = cloudCallerJwt ? `Bearer ${cloudCallerJwt}` : req.headers.authorization;
+      const parentType = parent_type || 'distribution_agency';
+      const provisionResult = await provision.provisionCustomerAuthUser({
+        email,
+        password,
+        parentAgencyId: cloudAgencyId,
         providerCompanyId: req.user.companyId,
-        req,
+        callerJwt,
+        fullName: full_name,
+        username: email.split('@')[0],
+        customerName: name,
       });
-      res.status(201).json(successResponse({ customer }, 201));
+
+      res.status(201).json(successResponse({
+        customer: {
+          id: provisionResult.account?.id || provisionResult.user?.id,
+          email: provisionResult.user?.email,
+          name: name || full_name || email.split('@')[0],
+          parentType,
+          agencyId: cloudAgencyId,
+          providerCompanyId: req.user.companyId,
+          status: 'ACTIVE',
+        },
+        authUser: provisionResult.user,
+        created: provisionResult.created,
+      }, 201));
     } catch (err) {
       next(err);
     }
