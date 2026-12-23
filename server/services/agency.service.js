@@ -392,7 +392,7 @@ class AgencyService {
     return getServiceRoleClient();
   }
 
-  async listFromSupabase({ providerCompanyId, search, status, isActive, limit = 50, offset = 0, client, includeArchived = false } = {}) {
+  async listFromSupabase({ providerCompanyId, search, status, isActive, limit = 50, offset = 0, client, includeArchived = false, parentAgencyIdFilter } = {}) {
     const { isConfigured } = require('../config/supabase');
     if (!isConfigured()) {
       throw new AppError('Supabase not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing).', 'SUPABASE_NOT_CONFIGURED', 503);
@@ -421,7 +421,7 @@ class AgencyService {
     // Build the data query.
     let q = supabaseClient
       .from('agencies')
-      .select('id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at')
+      .select('id, parent_agency_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at')
       .eq('provider_company_id', cloudProviderCompanyId)
       .order('created_at', { ascending: false })
       .order('id', { ascending: false })
@@ -448,6 +448,16 @@ class AgencyService {
       q = q.eq('is_active', boolVal ? 1 : 0);
     }
 
+    // Filter by hierarchy level: 'root' = Distribution Agencies only (no parent),
+    // 'child' = Sub-Agencies only (has parent), undefined = all agencies.
+    if (parentAgencyIdFilter === 'root') {
+      countQ = countQ.is('parent_agency_id', null);
+      q = q.is('parent_agency_id', null);
+    } else if (parentAgencyIdFilter === 'child') {
+      countQ = countQ.not('parent_agency_id', 'is', null);
+      q = q.not('parent_agency_id', 'is', null);
+    }
+
     // Exclude archived agencies by default (Migration 114 soft-delete model).
     if (excludeArchived) {
       countQ = countQ.is('archived_at', null);
@@ -469,11 +479,16 @@ class AgencyService {
         // Rebuild the data query without the archived filter as well.
         q = supabaseClient
           .from('agencies')
-          .select('id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at')
+          .select('id, parent_agency_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at')
           .eq('provider_company_id', cloudProviderCompanyId)
           .order('created_at', { ascending: false })
           .order('id', { ascending: false })
           .range(off, off + lim - 1);
+        if (parentAgencyIdFilter === 'root') {
+          q = q.is('parent_agency_id', null);
+        } else if (parentAgencyIdFilter === 'child') {
+          q = q.not('parent_agency_id', 'is', null);
+        }
         const { data, error } = await q;
         if (error) throw new AppError(error.message || 'Supabase agencies query failed', 'SUPABASE_AGENCIES_QUERY_FAILED', 502);
         return { total, agencies: data || [] };
@@ -488,11 +503,16 @@ class AgencyService {
       if (excludeArchived && isMissingArchivedAtColumn(error)) {
         q = supabaseClient
           .from('agencies')
-          .select('id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at')
+          .select('id, parent_agency_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at')
           .eq('provider_company_id', cloudProviderCompanyId)
           .order('created_at', { ascending: false })
           .order('id', { ascending: false })
           .range(off, off + lim - 1);
+        if (parentAgencyIdFilter === 'root') {
+          q = q.is('parent_agency_id', null);
+        } else if (parentAgencyIdFilter === 'child') {
+          q = q.not('parent_agency_id', 'is', null);
+        }
         const { data: data2, error: error2 } = await q;
         if (error2) throw new AppError(error2.message || 'Supabase agencies query failed', 'SUPABASE_AGENCIES_QUERY_FAILED', 502);
         return { total, agencies: data2 || [] };
@@ -515,14 +535,14 @@ class AgencyService {
     const supabaseClient = client || (await this._userScopedClient()) || getSupabaseClient();
     let { data, error } = await supabaseClient
       .from('agencies')
-      .select('id, company_id, provider_company_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, address, city, state, country, pincode, status, is_active, activated_at, suspended_at, created_at, updated_at')
+      .select('id, parent_agency_id, company_id, provider_company_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, address, city, state, country, pincode, status, is_active, activated_at, suspended_at, created_at, updated_at')
       .eq('id', id)
       .limit(1);
 
     if (error || !data || data.length === 0) {
       const byCode = await supabaseClient
         .from('agencies')
-        .select('id, company_id, provider_company_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, address, city, state, country, pincode, status, is_active, activated_at, suspended_at, created_at, updated_at')
+        .select('id, parent_agency_id, company_id, provider_company_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, address, city, state, country, pincode, status, is_active, activated_at, suspended_at, created_at, updated_at')
         .eq('agency_code', id)
         .limit(1);
       if (byCode.error) {
@@ -699,7 +719,9 @@ class AgencyService {
       const { data, error } = await supabaseClient
         .from('agencies')
         .select('status')
-        .eq('provider_company_id', cloudProviderCompanyId);
+        .eq('provider_company_id', cloudProviderCompanyId)
+        .is('parent_agency_id', null) // root Distribution Agencies only
+        .is('archived_at', null); // exclude archived — matches listing count
       if (error) throw new AppError(error.message || 'Supabase stats query failed', 'SUPABASE_STATS_QUERY_FAILED', 502);
 
       const counts = { PENDING: 0, ACTIVE: 0, SUSPENDED: 0, TERMINATED: 0 };
@@ -989,13 +1011,13 @@ class AgencyService {
     // Fetch parent to verify it exists and is not itself a sub-agency
     const { data: parent, error: parentErr } = await supabaseClient
       .from('agencies')
-      .select('id, agency_code, provider_company_id, name')
+      .select('id, parent_agency_id, agency_code, provider_company_id, name')
       .eq('id', cloudParentId)
       .limit(1);
     if (parentErr) throw new AppError(parentErr.message || 'Supabase parent fetch failed', 'SUPABASE_PARENT_FETCH_FAILED', 502);
     if (!parent || !parent[0]) throw new NotFoundError('Parent agency', cloudParentId);
     const parentRow = parent[0];
-    if (String(parentRow.agency_code || '').startsWith('SUB-')) {
+    if (parentRow.parent_agency_id) {
       throw new ValidationError('A sub-agency cannot be a parent agency.');
     }
     if (String(parentRow.status || '').toUpperCase() !== 'ACTIVE') {
@@ -1207,13 +1229,13 @@ class AgencyService {
       if (!uuidRe.test(agencyId)) {
         subAgencyLookup = await supabaseClient
           .from('agencies')
-          .select('id, agency_code, provider_company_id, status')
+          .select('id, parent_agency_id, agency_code, provider_company_id, status')
           .eq('agency_code', agencyId)
           .limit(1);
       } else {
         subAgencyLookup = await supabaseClient
           .from('agencies')
-          .select('id, agency_code, provider_company_id, status')
+          .select('id, parent_agency_id, agency_code, provider_company_id, status')
           .eq('id', agencyId)
           .limit(1);
       }
@@ -1221,8 +1243,8 @@ class AgencyService {
       if (!subAgencyLookup.data || !subAgencyLookup.data[0]) throw new NotFoundError('Sub-Agency', agencyId);
       cloudAgencyId = subAgencyLookup.data[0].id;
 
-      // Verify it IS a sub-agency (code starts with SUB-)
-      if (!String(subAgencyLookup.data[0].agency_code || '').startsWith('SUB-')) {
+      // Verify it IS a sub-agency (has a parent, per hierarchy)
+      if (!subAgencyLookup.data[0].parent_agency_id) {
         throw new ValidationError('Selected agency is not a sub-agency.');
       }
 
@@ -1334,39 +1356,52 @@ class AgencyService {
     }
 
     // ── 4. Create local mirror (operational only) ────────────────────────────
-    const localCustomer = this.db.transaction(() => {
-      this.db.run(
-        'INSERT INTO companies (id, name, status) VALUES (?,?,?)',
-        [customerCompanyId, name, 'ACTIVE'],
-      );
-      // Insert local CTA rows matching the Supabase mappings
-      for (const row of ctaRows) {
+    let localCustomer;
+    try {
+      localCustomer = this.db.transaction(() => {
         this.db.run(
-          `INSERT INTO customer_tenant_agencies (company_id, agency_id, provider_company_id, assigned_by, assigned_at)
-           VALUES (?,?,?,?,?)`,
-          [customerCompanyId, row.agency_id || null, row.provider_company_id, row.assigned_by, row.assigned_at],
+          'INSERT INTO companies (id, name, status) VALUES (?,?,?)',
+          [customerCompanyId, name, 'ACTIVE'],
         );
+        // Insert local CTA rows matching the Supabase mappings
+        for (const row of ctaRows) {
+          this.db.run(
+            `INSERT INTO customer_tenant_agencies (company_id, agency_id, provider_company_id, assigned_by, assigned_at)
+             VALUES (?,?,?,?,?)`,
+            [customerCompanyId, row.agency_id || null, row.provider_company_id, row.assigned_by, row.assigned_at],
+          );
+        }
+        this.audit({
+          actorId: actor ? actor.id : null,
+          companyId: providerCompanyId,
+          action: 'CUSTOMER_TENANT_CREATED',
+          entityType: 'CUSTOMER_TENANT',
+          entityId: customerCompanyId,
+          newValues: { name, agency_id: cloudAgencyId, distribution_agency_id: distributionAgencyId, parent_type: parentType, provider_company_id: effectiveProviderCompanyId },
+          req,
+        });
+        return {
+          id: customerCompanyId,
+          name,
+          agencyId: cloudAgencyId,
+          distributionAgencyId,
+          parentType,
+          providerCompanyId: effectiveProviderCompanyId,
+          status: 'ACTIVE',
+          created_at: now,
+        };
+      })();
+    } catch (localErr) {
+      // Rollback Supabase records on local failure
+      try {
+        await supabaseClient.from('customer_tenant_agency_history').delete().eq('company_id', cloudCustomerCompanyId);
+        await supabaseClient.from('customer_tenant_agencies').delete().eq('company_id', cloudCustomerCompanyId);
+        await supabaseClient.from('companies').delete().eq('id', cloudCustomerCompanyId);
+      } catch (rollbackErr) {
+        console.error('[customer-tenant] Supabase rollback failed:', rollbackErr.message);
       }
-      this.audit({
-        actorId: actor ? actor.id : null,
-        companyId: providerCompanyId,
-        action: 'CUSTOMER_TENANT_CREATED',
-        entityType: 'CUSTOMER_TENANT',
-        entityId: customerCompanyId,
-        newValues: { name, agency_id: cloudAgencyId, distribution_agency_id: distributionAgencyId, parent_type: parentType, provider_company_id: effectiveProviderCompanyId },
-        req,
-      });
-      return {
-        id: customerCompanyId,
-        name,
-        agencyId: cloudAgencyId,
-        distributionAgencyId,
-        parentType,
-        providerCompanyId: effectiveProviderCompanyId,
-        status: 'ACTIVE',
-        created_at: now,
-      };
-    })();
+      throw localErr;
+    }
 
     return localCustomer;
   }

@@ -347,12 +347,21 @@ router.get('/agencies/:id',
     if (!mcClient) throw new AppError('Supabase client unavailable', 'SUPABASE_CLIENT_UNAVAILABLE', 503);
     // Supabase is the ONLY authoritative source. No local fallback.
     const agency = await service.getByIdFromSupabase(req.params.id, mcClient);
+    // Fetch parent agency name if this agency has a parent (sub-agency).
+    let parentAgency = null;
+    if (agency && agency.parent_agency_id) {
+      try {
+        parentAgency = await service.getByIdFromSupabase(agency.parent_agency_id, mcClient);
+      } catch (e) {
+        parentAgency = null;
+      }
+    }
     // Fetch administrators and status history from Supabase using the cloud agency UUID.
     const [administrators, statusHistory] = await Promise.all([
       service.listAdministratorsFromSupabase(agency.id, mcClient),
       service.statusHistoryFromSupabase(agency.id, mcClient),
     ]);
-    res.json(successResponse({ agency, administrators, statusHistory }));
+    res.json(successResponse({ agency, parentAgency, administrators, statusHistory }));
   });
 
 router.post('/agencies',
@@ -826,70 +835,56 @@ router.post('/agencies/:id/administrators/:adminId/reset-password',
       }
 
       const service = svc();
-      let agency = null;
-      try {
-        agency = await service.getByIdFromSupabase(req.params.id);
-      } catch (cloudError) {
-        // Local-only agencies are still supported; ownership is enforced below.
-        agency = null;
-      }
-      let localAgencyId = req.params.id;
-      if (agency && agency.agency_code) {
-        const localAgency = service.findByCode(agency.agency_code);
-        if (localAgency) localAgencyId = localAgency.id;
-      }
-      service.getForCompany(localAgencyId, req.user.companyId);
+      const mcClient = await getMotherCompanySupabaseClient(req);
+      if (!mcClient) throw new AppError('Supabase client unavailable', 'SUPABASE_CLIENT_UNAVAILABLE', 503);
 
-      const admin = service.db.get(
-        `SELECT aa.id AS admin_id, aa.user_id, aa.status AS admin_status,
-                u.status AS user_status, u.supabase_user_id
-         FROM agency_administrators aa
-         JOIN users u ON u.id = aa.user_id
-         WHERE aa.id = ? AND aa.agency_id = ?`,
-        [req.params.adminId, localAgencyId],
-      );
-      if (!admin || admin.admin_status !== 'ACTIVE' || admin.user_status !== 'ACTIVE') {
+      // Verify agency exists in Supabase and belongs to this provider.
+      const agency = await service.getByIdFromSupabase(req.params.id, mcClient);
+      if (!agency) throw new NotFoundError('Agency', req.params.id);
+
+      // Fetch administrators from Supabase to find the matching admin.
+      const administrators = await service.listAdministratorsFromSupabase(agency.id, mcClient);
+      const admin = administrators.find((a) => a.id === req.params.adminId);
+      if (!admin) throw new NotFoundError('Active agency administrator', req.params.adminId);
+      if (String(admin.status || '').toUpperCase() !== 'ACTIVE') {
         throw new NotFoundError('Active agency administrator', req.params.adminId);
       }
 
-      const passwordHash = await PasswordService.hash(password);
-      if (admin.supabase_user_id) {
-        const { isConfigured, getSupabaseClient } = require('../config/supabase');
-        if (!isConfigured()) {
-          throw new AppError('Supabase is unavailable for resetting this Auth password.', 'SUPABASE_UNAVAILABLE', 503);
-        }
-        const { error } = await getSupabaseClient().auth.admin.updateUserById(
-          admin.supabase_user_id,
-          { password },
-        );
-        if (error) {
-          throw new AppError('Supabase rejected the administrator password reset.', 'SUPABASE_AUTH_UPDATE_FAILED', 502);
-        }
-        const { error: profileError } = await getSupabaseClient().from('profiles')
-          .update({ must_change_password: true }).eq('user_id', admin.supabase_user_id);
-        if (profileError) {
-          console.warn('[mother-company] password reset succeeded but profile flag sync failed:', profileError.code || 'unknown');
-        }
+      // admin.user_id is the Supabase Auth user ID (from agency_administrators.user_id -> supabase_users.id).
+      const supabaseUserId = admin.user_id;
+      if (!supabaseUserId) {
+        throw new AppError('Administrator has no Auth linkage.', 'NO_AUTH_LINKAGE', 400);
       }
 
-      service.db.transaction(() => {
-        service.db.run(
-          'UPDATE users SET password_hash = ?, must_change_password = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-          [passwordHash, admin.user_id],
-        );
-        service.audit({
-          actorId: req.user.userId,
-          companyId: req.user.companyId,
-          action: 'MOTHER_COMPANY_ADMIN_PASSWORD_RESET',
-          entityType: 'AGENCY_ADMIN',
-          entityId: admin.user_id,
-          oldValues: { agency_id: localAgencyId },
-          newValues: { must_change_password: true },
-          req,
-        });
-      })();
+      const { isConfigured, getSupabaseClient } = require('../config/supabase');
+      if (!isConfigured()) {
+        throw new AppError('Supabase is unavailable for resetting this Auth password.', 'SUPABASE_UNAVAILABLE', 503);
+      }
+      const { error } = await getSupabaseClient().auth.admin.updateUserById(
+        supabaseUserId,
+        { password },
+      );
+      if (error) {
+        throw new AppError('Supabase rejected the administrator password reset.', 'SUPABASE_AUTH_UPDATE_FAILED', 502);
+      }
+      const { error: profileError } = await getSupabaseClient().from('profiles')
+        .update({ must_change_password: true }).eq('user_id', supabaseUserId);
+      if (profileError) {
+        console.warn('[mother-company] password reset succeeded but profile flag sync failed:', profileError.code || 'unknown');
+      }
 
-      res.json(successResponse({ administratorId: admin.admin_id, updated: true }));
+      service.audit({
+        actorId: req.user.userId,
+        companyId: req.user.companyId,
+        action: 'MOTHER_COMPANY_ADMIN_PASSWORD_RESET',
+        entityType: 'AGENCY_ADMIN',
+        entityId: admin.id,
+        oldValues: { agency_id: agency.id },
+        newValues: { must_change_password: true },
+        req,
+      });
+
+      res.json(successResponse({ administratorId: admin.id, updated: true }));
     } catch (err) {
       next(err);
     }
