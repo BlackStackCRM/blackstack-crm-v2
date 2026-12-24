@@ -8,8 +8,14 @@
   const routes = {
     'dashboard': { module: 'dashboard' },
     'mother-company': { module: 'motherCompany' },
-    // PHASE 1 (old account architecture removal): the mother-company,
-    // agency-control, customer-tenants and hierarchy routes have been retired.
+    // FIX (DA sub-agency/customer creation): restore the agency self-service
+    // routes. My Hierarchy is where a Distribution Agency creates Sub-Agencies
+    // and Customer/Tenant accounts (POST /api/agency/sub-agencies and
+    // POST /api/agency/customer-tenants). Agency Control serves the same
+    // purpose for platform operators and sub-agency customers-only mode.
+    'agency-control': { module: 'agencyControl' },
+    'agency-control/customers': { module: 'agencyControl', mode: 'customers-only' },
+    'hierarchy': { module: 'hierarchy' },
     'wallet': { module: 'wallet' },
     'subscriptions': { module: 'subscriptions' },
     'storage': { module: 'storage' },
@@ -257,6 +263,10 @@
   // wallet, change-password, error pages) or already covered by `restricted`.
   const ROUTE_PERMISSIONS = {
     'mother-company': 'mother_company.view',
+    // Agency self-service pages mirror the Sidebar permission gates.
+    'agency-control': ['agency_control.subagencies.view', 'agency_control.customers.manage'],
+    'agency-control/customers': 'agency_control.customers.manage',
+    'hierarchy': ['agency_control.subagencies.view', 'agency_control.customers.manage'],
     'leads': 'leads.view',
     'contacts': 'contacts.view',
     'organizations': 'organizations.view',

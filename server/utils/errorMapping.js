@@ -66,6 +66,20 @@ function classifyError(err) {
     return mapped;
   }
 
+  // Curated server-side failures (502/503/504) may surface their safe,
+  // operator-facing message. These codes never carry SQL, tokens, or
+  // credentials — only actionable provisioning/persistence text.
+  const SAFE_5XX_CODE = /^(SUPABASE_|AGENCY_SYNC_REQUIRED$|IDENTITY_MISMATCH$|ACCOUNT_WRITE_FAILED$|PROFILE_WRITE_FAILED$|PROVISION_)/;
+  if (err && Number.isInteger(err.status) && err.status >= 500 && err.status < 600
+    && SAFE_5XX_CODE.test(originalCode)) {
+    return {
+      code: originalCode,
+      status: err.status,
+      message: err.message,
+      classification: 'APPLICATION_ERROR',
+    };
+  }
+
   if (/FOREIGN KEY constraint failed/i.test(message)
     || originalCode === 'SQLITE_CONSTRAINT_FOREIGNKEY') {
     return {

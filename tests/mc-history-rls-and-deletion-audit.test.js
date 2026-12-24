@@ -626,7 +626,7 @@ describe('P4.8 offline — agencies archive / unarchive RLS (114)', () => {
       // countQ is rebuilt without archived_at filter
       expect(svcSrc).toMatch(/Rebuild the data query without the archived filter as well/);
       // q is rebuilt with the full column select (not just count)
-      expect(svcSrc).toMatch(/select\('id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at'/);
+      expect(svcSrc).toMatch(/select\('id, parent_agency_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at'/);
       // Both retries recognize PostgreSQL undefined-column and PostgREST
       // schema-cache missing-column variants for archived_at.
       expect(svcSrc).toMatch(/function isMissingArchivedAtColumn\(error\)/);

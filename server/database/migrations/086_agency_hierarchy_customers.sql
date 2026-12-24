@@ -33,7 +33,7 @@ CREATE INDEX IF NOT EXISTS idx_agency_parent_parent ON agency_parent_relationshi
 
 CREATE TABLE IF NOT EXISTS customer_tenant_agencies (
   company_id          TEXT PRIMARY KEY,
-  agency_id           TEXT NOT NULL,
+  agency_id           TEXT,
   provider_company_id TEXT NOT NULL,
   assigned_by         TEXT,
   assigned_at         DATETIME DEFAULT CURRENT_TIMESTAMP,

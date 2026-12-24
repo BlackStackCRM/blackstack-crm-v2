@@ -7,6 +7,12 @@ const { generateId } = require('../utils/generateId');
 const { AuthenticationError, ValidationError, NotFoundError } = require('../utils/errors');
 const { resolveHierarchyRole } = require('./rbac.service');
 const { permissionsForHierarchyRole } = require('../auth/rolePermissions');
+const {
+  resilientSignIn,
+  resilientGetUser,
+  resilientRefreshToken,
+  resilientSignOut,
+} = require('./supabaseResilience');
 
 class AuthService {
   constructor(conn) {
@@ -250,6 +256,9 @@ class AuthService {
    *   'unavailable'     — Supabase unreachable / unconfigured (login FAILS —
    *                       there is NO offline fallback in the Supabase-only
    *                       architecture)
+   *
+   * T-08: Now uses circuit breaker, exponential backoff, and retry logic
+   *       for improved resilience against transient Supabase failures.
    */
   async _verifyAgainstSupabase(identifier, password) {
     try {
@@ -260,16 +269,29 @@ class AuthService {
       }
       const sb = getSupabaseClient();
       const email = String(identifier).trim().toLowerCase();
-      const { data, error } = await sb.auth.signInWithPassword({ email, password });
-      if (error || !data || !data.user) {
-        const msg = String((error && (error.message || error.code)) || '').toLowerCase();
-        const definitive = msg.includes('invalid login credentials') || msg.includes('invalid credentials');
-        console.warn('[auth] supabase credential check failed:', error && (error.message || error.code));
-        return definitive ? 'invalid' : 'unavailable';
+
+      // T-08: Use resilient sign in with circuit breaker and exponential backoff
+      // resilientSignIn resolves with the Supabase auth response ({ user, session })
+      // and rejects on Supabase/circuit errors. Keep this contract in sync with
+      // the other call sites; do not destructure { data, error } here.
+      const signIn = await resilientSignIn(sb, email, password, {
+        maxRetries: 3,
+        baseDelayMs: 1000,
+        maxDelayMs: 15_000,
+        onRetry: (attempt, err) => {
+          console.warn(`[auth] supabase sign in retry ${attempt}/3: ${err.message}`);
+        },
+      });
+
+      if (!signIn || !signIn.user) {
+        // Defensive: resilientSignIn should throw on error, but never treat a
+        // response without a user as authenticated.
+        console.warn('[auth] supabase credential check returned no user for', email);
+        return 'unavailable';
       }
       console.log('[auth] supabase credential check OK for', email);
-      const accessToken = data.session ? data.session.access_token : null;
-      const refreshToken = data.session ? data.session.refresh_token : null;
+      const accessToken = signIn.session ? signIn.session.access_token : null;
+      const refreshToken = signIn.session ? signIn.session.refresh_token : null;
       // Persist the refresh token through the main-process encrypted sink so a
       // request-scoped access token can be minted later (RLS-safe reads). The
       // credential check itself is unchanged; no token value is logged.
@@ -286,8 +308,30 @@ class AuthService {
       // desktop client may read RLS-protected rows is by authenticating AS the
       // user (Authorization: Bearer <token>). RLS then resolves auth.uid() to
       // this user and exposes exactly their own tenant rows.
-      return { userId: data.user.id, accessToken, refreshToken };
+      return { userId: signIn.user.id, accessToken, refreshToken };
     } catch (e) {
+      // Check if it's a circuit breaker error
+      if (e.message && e.message.includes('circuit breaker OPEN')) {
+        console.warn('[auth] supabase circuit breaker open:', e.message);
+        return 'unavailable';
+      }
+      // Invalid credentials are definitive rejections — return 'invalid' so
+      // the caller produces "Invalid credentials." instead of the misleading
+      // "authentication service is unreachable" message.
+      const msg = String(e.message || '').toLowerCase();
+      const definitive =
+        msg.includes('invalid login credentials') ||
+        msg.includes('invalid credentials') ||
+        msg.includes('invalid password') ||
+        msg.includes('user not found') ||
+        e.status === 401 ||
+        e.status === 400 ||
+        e.code === '401' ||
+        e.code === '400';
+      if (definitive) {
+        console.warn('[auth] supabase invalid credentials for', identifier);
+        return 'invalid';
+      }
       console.warn('[auth] supabase check threw:', e.message);
       return 'unavailable';
     }
@@ -423,7 +467,12 @@ class AuthService {
         const { isConfigured, getSupabaseClient } = require('../config/supabase');
         if (!isConfigured()) return;
         const sb = getSupabaseClient();
-        await sb.auth.signOut();
+        // T-08: Use resilient sign out with circuit breaker and retry
+        await resilientSignOut(sb, {
+          maxRetries: 1,
+          baseDelayMs: 500,
+          maxDelayMs: 3_000,
+        });
       } catch (e) {
         console.warn('[auth] cloud signOut skipped:', e.message);
       }
@@ -457,10 +506,15 @@ class AuthService {
       }
       const sb = getSupabaseClient();
       const email = String(user.email).trim().toLowerCase();
-      // Verify the current password in the cloud (this also gives us the
-      // access token needed for updateUserById-less self password change).
-      const { data: signIn, error: signInErr } = await sb.auth.signInWithPassword({ email, password: oldPassword });
-      if (signInErr || !signIn || !signIn.session) {
+      // T-08: Use resilient sign in for password verification
+      // resilientSignIn resolves with the Supabase auth response ({ user, session })
+      // and rejects on Supabase/circuit errors.
+      const signIn = await resilientSignIn(sb, email, oldPassword, {
+        maxRetries: 2,
+        baseDelayMs: 1000,
+        maxDelayMs: 10_000,
+      });
+      if (!signIn || !signIn.session) {
         throw new AuthenticationError('Current password is incorrect.');
       }
       const { error: updErr } = await sb.auth.updateUser(
@@ -506,6 +560,8 @@ class AuthService {
    * query error all fail closed. The caller-supplied context userId is used
    * ONLY as a required-identity guard, never as authority to read another
    * user's profile (the Supabase row is always the token's own subject).
+   *
+   * T-08: Uses resilient getUser with circuit breaker and retry logic.
    */
   async getProfile(context, accessToken) {
     if (!context || !context.userId) throw new AuthenticationError('Authentication required.');
@@ -612,6 +668,8 @@ class AuthService {
    * Verifies the current password in Supabase Auth and writes the new one THERE
    * using the caller's own email claim. No local users row is required and no
    * local password hash is used.
+   *
+   * T-08: Uses resilient sign in with circuit breaker and retry logic.
    */
   async changePasswordCloud(user, oldPassword, newPassword, deps = {}) {
     if (!user || !user.email) throw new AuthenticationError('Authentication required.');
@@ -628,10 +686,19 @@ class AuthService {
     }
     const sb = getSupabaseClient();
     const email = String(user.email).trim().toLowerCase();
-    const { data: signIn, error: signInErr } = await sb.auth.signInWithPassword({ email, password: oldPassword });
-    if (signInErr || !signIn || !signIn.session) {
+
+    // resilientSignIn resolves with the Supabase auth response ({ user, session })
+    // and rejects on Supabase/circuit errors.
+    const signIn = await resilientSignIn(sb, email, oldPassword, {
+      maxRetries: 2,
+      baseDelayMs: 1000,
+      maxDelayMs: 10_000,
+    });
+
+    if (!signIn || !signIn.session) {
       throw new AuthenticationError('Current password is incorrect.');
     }
+
     const { error: updErr } = await sb.auth.updateUser(
       { password: newPassword },
       { token: signIn.session.access_token },

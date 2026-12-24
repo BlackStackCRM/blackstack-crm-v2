@@ -1,8 +1,10 @@
 const { AuthorizationError, NotFoundError, AppError } = require('../utils/errors');
 
 class WalletSubscriptionService {
-  constructor() {
-    // No local SQLite dependency — all data via Supabase
+  constructor(db) {
+    // T-05: Accept optional db for connection isolation (not used by this service, which uses Supabase only)
+    // but kept for API compatibility with workers that pass their dedicated connection
+    this._db = db;
   }
 
   _supabaseClient(caller) {

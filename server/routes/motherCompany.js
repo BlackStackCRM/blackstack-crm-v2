@@ -161,41 +161,47 @@ router.get('/account-types',
       if (!mcClient) throw new AppError('Supabase client unavailable', 'SUPABASE_CLIENT_UNAVAILABLE', 503);
       const providerCompanyId = req.user.companyId;
 
-      // Distribution Agencies: agencies with no parent (non-archived only, to match listing)
-      const daCountRes = await mcClient
+      // Distribution Agencies vs Sub-Agencies: hierarchy lives in
+      // agency_parent_relationships (migration 007); agencies.parent_agency_id
+      // does not exist in production. Count in memory so the split is scoped to
+      // this provider.
+      const { data: providerAgencyRows, error: providerAgencyErr } = await mcClient
         .from('agencies')
-        .select('id', { count: 'exact' })
+        .select('id')
         .eq('provider_company_id', providerCompanyId)
-        .is('parent_agency_id', null)
         .is('archived_at', null)
-        .limit(0);
-      if (daCountRes.error) throw new AppError(daCountRes.error.message || 'DA count query failed', 'DA_COUNT_FAILED', 502);
+        .limit(100000);
+      if (providerAgencyErr) throw new AppError(providerAgencyErr.message || 'DA count query failed', 'DA_COUNT_FAILED', 502);
 
-      // Sub-Agencies: agencies with a parent (non-archived only, to match listing)
-      const saCountRes = await mcClient
-        .from('agencies')
-        .select('id', { count: 'exact' })
-        .eq('provider_company_id', providerCompanyId)
-        .not('parent_agency_id', 'is', null)
-        .is('archived_at', null)
-        .limit(0);
-      if (saCountRes.error) throw new AppError(saCountRes.error.message || 'SA count query failed', 'SA_COUNT_FAILED', 502);
+      const { data: relationshipRows, error: relationshipErr } = await mcClient
+        .from('agency_parent_relationships')
+        .select('child_agency_id')
+        .limit(100000);
+      if (relationshipErr) throw new AppError(relationshipErr.message || 'SA count query failed', 'SA_COUNT_FAILED', 502);
 
-      // Customer/Tenants: companies with a customer_tenant_agencies mapping.
+      const childIds = new Set((relationshipRows || []).map(r => r.child_agency_id).filter(Boolean));
+      const allAgencyCount = (providerAgencyRows || []).length;
+      const subAgencyCount = (providerAgencyRows || []).filter(a => childIds.has(a.id)).length;
+      const daCount = allAgencyCount - subAgencyCount;
+
+      // Customer/Tenants: distinct companies with a customer_tenant_agencies mapping.
       // Mother Company (companies.id = 'default') is the root company and must
-      // never appear as a customer/tenant.
-      const ctCountRes = await mcClient
+      // never appear as a customer/tenant. Count distinct companies (a company
+      // maps to exactly one agency, but counting rows would overcount if the
+      // table ever contained duplicates).
+      const ctRowsRes = await mcClient
         .from('customer_tenant_agencies')
-        .select('company_id', { count: 'exact' })
+        .select('company_id')
         .eq('provider_company_id', providerCompanyId)
         .neq('company_id', 'default')
-        .limit(0);
-      if (ctCountRes.error) throw new AppError(ctCountRes.error.message || 'CT count query failed', 'CT_COUNT_FAILED', 502);
+        .limit(100000);
+      if (ctRowsRes.error) throw new AppError(ctRowsRes.error.message || 'CT count query failed', 'CT_COUNT_FAILED', 502);
+      const customerTenantCount = new Set((ctRowsRes.data || []).map((r) => r.company_id)).size;
 
       res.json(successResponse({
-        distributionAgencies: daCountRes.count || 0,
-        subAgencies: saCountRes.count || 0,
-        customerTenants: ctCountRes.count || 0,
+        distributionAgencies: daCount,
+        subAgencies: subAgencyCount,
+        customerTenants: customerTenantCount,
       }));
     } catch (err) { next(err); }
   });
@@ -247,14 +253,10 @@ router.get('/accounts',
         const lim = Math.min(Number(req.query.limit) || 50, 200);
         const off = Math.max(Number(req.query.offset) || 0, 0);
 
-        let countQ = mcClient
-          .from('customer_tenant_agencies')
-          .select('company_id', { count: 'exact' })
-          .eq('provider_company_id', req.user.companyId)
-          .neq('company_id', 'default')
-          .limit(0);
-
-        let q = mcClient
+        // Count and list from `companies` with the embedded CTA filter, so the
+        // total is the number of DISTINCT tenant companies (not CTA rows) and
+        // search/status apply to the company name/status.
+        const buildQ = () => mcClient
           .from('companies')
           .select(`
             id, name, status, created_at, updated_at,
@@ -262,17 +264,23 @@ router.get('/accounts',
           `)
           .eq('customer_tenant_agencies.provider_company_id', req.user.companyId)
           .neq('id', 'default')
-          .order('created_at', { ascending: false })
-          .range(off, off + lim - 1);
+          .order('created_at', { ascending: false });
+
+        let q = buildQ().range(off, off + lim - 1);
+        let countQ = mcClient
+          .from('companies')
+          .select('id', { count: 'exact', head: true })
+          .eq('customer_tenant_agencies.provider_company_id', req.user.companyId)
+          .neq('id', 'default');
 
         if (req.query.search) {
           const ilike = `%${req.query.search}%`;
-          countQ = countQ.or(`name.ilike.${ilike}`);
           q = q.or(`name.ilike.${ilike}`);
+          countQ = countQ.or(`name.ilike.${ilike}`);
         }
         if (req.query.status) {
-          countQ = countQ.eq('status', req.query.status);
           q = q.eq('status', req.query.status);
+          countQ = countQ.eq('status', req.query.status);
         }
 
         const countRes = await countQ;
@@ -519,6 +527,24 @@ router.get('/customer-tenants/:id',
       const c = data[0];
       const cta = c.customer_tenant_agencies?.[0] || {};
 
+      // Administrators of this tenant (local mirror) and their Supabase Auth
+      // linkage, so View Details shows the login identity behind the tenant.
+      const administrators = getConn().all(
+        `SELECT id, full_name, email, username, role, status, supabase_user_id
+         FROM users WHERE company_id = ? AND role = 'CUSTOMER_ADMIN'
+         ORDER BY created_at DESC`,
+        [c.id],
+      ).map((u) => ({
+        id: u.id,
+        fullName: u.full_name,
+        email: u.email,
+        username: u.username,
+        role: u.role,
+        status: u.status,
+        authUserId: u.supabase_user_id || null,
+      }));
+      const primaryAuthUserId = administrators.find((a) => String(a.status).toUpperCase() === 'ACTIVE')?.authUserId || administrators[0]?.authUserId || null;
+
       let agencyInfo = null;
       if (cta.agency_id) {
         const { data: agencyData } = await mcClient
@@ -544,6 +570,8 @@ router.get('/customer-tenants/:id',
           parentAgencyName: agencyInfo ? agencyInfo.name : null,
           parentType: cta.agency_id ? 'agency' : 'mother_company',
           type: 'customer_tenant',
+          administrators,
+          authUserId: primaryAuthUserId,
         }
       }));
     } catch (err) {

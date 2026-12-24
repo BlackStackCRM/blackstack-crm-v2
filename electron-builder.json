@@ -2,8 +2,8 @@
   "appId": "com.blackstack.crm",
   "productName": "BlackStack CRM",
   "artifactName": "BlackStack-CRM-Setup-${version}.exe",
-    "directories": {
-    "output": "dist-1.2.29"
+  "directories": {
+    "output": "dist-1.2.31"
   },
   "files": [
     "electron/**",
@@ -26,7 +26,9 @@
     "target": [
       {
         "target": "nsis",
-        "arch": ["x64"]
+        "arch": [
+          "x64"
+        ]
       }
     ],
     "verifyUpdateCodeSignature": false,

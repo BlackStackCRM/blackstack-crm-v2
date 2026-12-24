@@ -59,7 +59,7 @@ export interface Plan {
 }
 
 /** Legacy ownership sentinel. NEVER a valid Mother Company identity. */
-const LEGACY_PROVIDER_IDS = new Set(['', 'default', 'DEFAULT', 'Default']);
+const LEGACY_PROVIDER_IDS = new Set(['']);
 
 export function isLegacyProvider(value: unknown): boolean {
   return LEGACY_PROVIDER_IDS.has(String(value ?? '').trim());

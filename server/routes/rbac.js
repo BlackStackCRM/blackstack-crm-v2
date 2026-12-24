@@ -1,11 +1,14 @@
 /**
- * AUTH PASSWORD ROUTES — /api/auth/password
+ * AUTH PASSWORD + ACCOUNT CREATION ROUTES — /api/accounts + /api/auth/password
  *
- * PHASE 1 (old account architecture removal): the account-creation endpoint
- * POST /api/accounts/create has been retired with the old Mother Company /
- * Agency / Sub-Agency / Customer hierarchy. Only the Supabase-backed password
- * change endpoint remains here — it is part of the protected authentication
- * surface (used by the change-password screen).
+ * CREATION (POST /api/accounts/create) — RESTORED (DA sub-agency/customer
+ *   creation workflow). The caller's role and agency scope come from the
+ *   verified session claims (never the request body); the child identity is
+ *   provisioned through the trusted Supabase Edge Function via
+ *   rbac.createChildAccount (see services/rbac.service.js). Creation matrix:
+ *     agency          → sub_agency | customer_tenant (under its own agency)
+ *     sub_agency      → customer_tenant (under ITSELF only)
+ *     customer_tenant → nothing (403)
  *
  * PASSWORD CHANGE (POST /api/auth/password/change)
  *   Verifies the current password in Supabase Auth and writes the new one
@@ -18,10 +21,79 @@ const { authMiddleware } = require('../middleware/auth');
 const { getConn } = require('../utils/db');
 const { successResponse } = require('../utils/response');
 const { ValidationError, AuthorizationError, NotFoundError } = require('../utils/errors');
+const rbac = require('../services/rbac.service');
+const { requirePermission } = require('../middleware/rbac');
 
 const router = express.Router();
 
+// FIX (backend authorization parity): the My Hierarchy creation workflow is
+// guarded server-side by the same agency_control.* permission codes the UI
+// checks. The codes arrive deterministically from the cloud hierarchy role
+// (auth/rolePermissions agency baseline), so every authorized Distribution
+// Agency Administrator passes without per-agency grants; Sub-Agencies fail
+// the subagencies.create check (403) and Customer/Tenants fail both.
+const DA_SUBAGENCY_CREATE = 'agency_control.subagencies.create';
+const DA_CUSTOMER_MANAGE = 'agency_control.customers.manage';
+
 const db = () => getConn();
+
+// ── POST /api/accounts/create ──────────────────────────────────────────────
+router.post('/accounts/create',
+  authMiddleware,
+  requirePermission((req) => (
+    // Role decides which capability code guards this creation attempt; an
+    // unknown/forbidden role fails closed on both codes.
+    req.body && req.body.role === 'sub_agency' ? DA_SUBAGENCY_CREATE : DA_CUSTOMER_MANAGE
+  )),
+  [
+    body('email').isString().trim().isLength({ max: 254 }).withMessage('Email must be 254 characters or fewer.'),
+    body('role').isIn(['sub_agency', 'customer_tenant']).withMessage('Invalid role.'),
+    body('password').optional({ values: 'falsy' }).isString().isLength({ min: 10 }).withMessage('Password must be at least 10 characters.'),
+    body('displayName').optional({ values: 'falsy' }).isString().trim().isLength({ max: 200 }),
+  ],
+  async (req, res, next) => {
+    try {
+      const b = req.body || {};
+      // The caller is re-derived from the SIGNED SESSION claims — the same
+      // claims authMiddleware verifies against the live Supabase profile on
+      // every request. The request body can never claim a role or a parent.
+      const caller = {
+        role: req.user.hierarchyRole,
+        localAgencyId: req.user.agencyId || null,
+        localCompanyId: req.user.companyId || null,
+        supabaseUserId: req.user.supabaseUserId || req.user.userId,
+      };
+      const targetRole = b.role;
+      const password = b.password || rbac.generatePassword();
+      const displayName = (b.displayName || b.display_name || b.full_name || b.fullname
+        || String(b.email || '').split('@')[0]).trim();
+      // A client-supplied parentAgencyId must equal the caller's own agency
+      // (assertCanCreate enforces this); the Edge Function re-verifies anyway.
+      const requestedParent = b.parentAgencyId || b.parent_agency_id || null;
+      const account = await rbac.createChildAccount(caller, {
+        email: b.email,
+        password,
+        targetRole,
+        displayName,
+        parentAgencyId: requestedParent,
+      });
+      // assertCanCreate already rejects a parent outside the caller's scope;
+      // for agency/sub_agency callers the effective parent is their own agency;
+      // only a Mother Company caller may pass an explicit parent.
+      res.status(201).json(successResponse({
+        account: {
+          username: account.username,
+          email: account.email,
+          role: account.role,
+          parentAgencyId: account.parentAgencyId,
+          supabaseUserId: account.supabaseUserId,
+        },
+        // one-time password — returned only to the creating parent, never logged
+        oneTimePassword: password,
+        mustChangePassword: true,
+      }, 201));
+    } catch (err) { next(err); }
+  });
 
 // ── POST /api/auth/password/change ───────────────────────────────────────────
 router.post('/auth/password/change',

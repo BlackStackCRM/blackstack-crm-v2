@@ -198,6 +198,12 @@
   <script src="/js/pages/settings.js"></script>
   <script src="/js/pages/search.js"></script>
   <script src="/js/pages/profile.js"></script>
+  <!-- FIX (DA dashboard options missing): the My Hierarchy and Agency Control
+       page modules were routed in app.js but never loaded — PageModules.hierarchy
+       / .agencyControl were undefined, so the pages (with their Create Sub-Agency
+       / Create Customer Tenant actions) could never render. -->
+  <script src="/js/pages/hierarchy.js"></script>
+  <script src="/js/pages/agency-control.js"></script>
   <script src="/js/pages/404.js"></script>
   <script src="/js/pages/403.js"></script>
   <script src="/js/pages/500.js"></script>

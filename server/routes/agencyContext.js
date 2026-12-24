@@ -45,19 +45,25 @@ router.get('/my-context', authMiddleware, async (req, res, next) => {
       auth: { persistSession: false, autoRefreshToken: false },
     });
 
-    // 1. Own agency row
+    // 1. Own agency row. NOTE: hierarchy is tracked in agency_parent_relationships
+    //    (migration 007); agencies.parent_agency_id does not exist in production.
     const { data: agencyRows, error: aErr } = await client
       .from('agencies')
-      .select('id, company_id, provider_company_id, parent_agency_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, address, city, state, country, pincode, status, created_at')
+      .select('id, company_id, provider_company_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, address, city, state, country, pincode, status, created_at')
       .eq('id', agencyId).limit(1);
     if (aErr) return next(aErr);
     const agency = row0(agencyRows);
     if (!agency) throw new NotFoundError('Agency', agencyId);
 
-    // 2. Parent (for sub_agency) and children (for agency)
+    // 2. Parent (for sub_agency) and children (for agency) via agency_parent_relationships
     let parentAgency = null;
-    if (agency.parent_agency_id) {
-      const { data } = await client.from('agencies').select('*').eq('id', agency.parent_agency_id).limit(1);
+    const { data: parentRel } = await client
+      .from('agency_parent_relationships')
+      .select('parent_agency_id')
+      .eq('child_agency_id', agencyId)
+      .maybeSingle();
+    if (parentRel?.parent_agency_id) {
+      const { data } = await client.from('agencies').select('*').eq('id', parentRel.parent_agency_id).limit(1);
       parentAgency = row0(data) || null;
     }
     const { data: childLinks } = await client
@@ -77,12 +83,33 @@ router.get('/my-context', authMiddleware, async (req, res, next) => {
       .from('customer_tenant_agencies')
       .select('company_id, agency_id')
       .in('agency_id', scopeIds);
-    const customers = (ctaRows || []).map(c => ({
-      companyId: c.company_id,
-      agencyId: c.agency_id,
-      name: c.company_id,
-      status: '—',
-    }));
+    const ctaList = ctaRows || [];
+    // Enrich with the company and owning-agency names (still RLS-scoped to the
+    // caller's subtree). The MC root company must never be presented as a tenant.
+    const companyIds = [...new Set(ctaList.map((c) => c.company_id).filter(Boolean))];
+    const agencyIds = [...new Set(ctaList.map((c) => c.agency_id).filter(Boolean))];
+    const companyMap = new Map();
+    const agencyNameMap = new Map();
+    if (companyIds.length) {
+      const { data: companies } = await client.from('companies').select('id, name, status').in('id', companyIds);
+      (companies || []).forEach((c) => companyMap.set(c.id, c));
+    }
+    if (agencyIds.length) {
+      const { data: ags } = await client.from('agencies').select('id, name').in('id', agencyIds);
+      (ags || []).forEach((a) => agencyNameMap.set(a.id, a.name));
+    }
+    const customers = ctaList
+      .filter((c) => c.company_id && c.company_id !== 'default')
+      .map((c) => {
+        const co = companyMap.get(c.company_id);
+        return {
+          companyId: c.company_id,
+          agencyId: c.agency_id,
+          agencyName: c.agency_id ? agencyNameMap.get(c.agency_id) || null : null,
+          name: co ? co.name : c.company_id,
+          status: co ? co.status : '—',
+        };
+      });
 
     // 4. Agency administrators (visible via subtree RLS)
     const { data: adminRows } = await client

@@ -21,6 +21,7 @@
  */
 
 const { readVisibleAgencyIds } = require('../auth/cloudVisibility');
+const { ValidationError, AuthorizationError, NotFoundError, AppError } = require('../utils/errors');
 const { readCloudProfile } = require('../auth/cloudProfile');
 const { readAccessibleCompanyIds, readAccountInfo } = require('../auth/cloudScope');
 
@@ -280,6 +281,251 @@ module.exports = {
   readVisibleAgencyIds,
   readAccessibleCompanyIds,
   readAccountInfo,
+  // Legacy (internal only, not for account hierarchy)
+  resolveHierarchyRole,
+  getVisibleAgencyIds,
+  resolveCaller,
+};
+
+// ============================================================================
+// CHILD ACCOUNT CREATION (restored — My Hierarchy "Create Sub-Agency" /
+// "Create Customer Tenant" workflow)
+//
+// The PHASE 1 retirement deleted createChildAccount()/generatePassword() along
+// with POST /api/accounts/create, so a Distribution Agency could no longer
+// create Sub-Agencies or Customer/Tenant accounts from My Hierarchy. They are
+// restored here as a SUPERABASE-FIRST flow implemented entirely through the
+// trusted provisioning Edge Function (provision-agency-admin):
+//
+//   * The CALLER's identity, role and agency scope are resolved from the
+//     session JWT claims (verified against the live Supabase profile by
+//     authMiddleware on every request) — never from the request body.
+//   * The CHILD's Supabase Auth identity, profile, agency row,
+//     agency_parent_relationships / customer_tenant_agencies mapping are
+//     created by the Edge Function under the service role, with the parent
+//     agency and provider company resolved from TRUSTED server-side data.
+//   * The creation matrix is enforced twice: here (assertCanCreate) and again
+//     inside the Edge Function (HIERARCHY_FORBIDDEN fail-closed).
+//
+// No service-role credential is used by, or shipped with, the desktop app.
+// ============================================================================
+
+const crypto = require('crypto');
+const { getConn } = require('../utils/db');
+const { generateId } = require('../utils/generateId');
+const { localIdToCloudUuid } = require('./supabase.service');
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Resolve a parent agency id to its LOCAL id. Mother Company API payloads can
+ * carry Supabase UUIDs; the local mirror keys relationships on local ids. If the
+ * value is a UUID that is not a local agency id, try the deterministic
+ * local→cloud mapping in reverse (localIdToCloudUuid) so the new sub-agency
+ * still appears under the right Distribution Agency locally.
+ */
+function resolveLocalParent(db, parentId) {
+  if (!parentId) return null;
+  if (db.get('SELECT id FROM agencies WHERE id = ? LIMIT 1', [parentId])) return parentId;
+  let rows = [];
+  try { rows = db.all('SELECT id FROM agencies') || []; } catch { return parentId; }
+  for (const row of rows) {
+    try {
+      if (localIdToCloudUuid(row.id) === parentId) return row.id;
+    } catch { /* non-mappable id */ }
+  }
+  return parentId;
+}
+
+/**
+ * Best-effort LOCAL mirror of a successfully provisioned cloud account.
+ * The Edge Function is authoritative in Supabase; the desktop's operational
+ * store (SQLite) must also contain the new agency/company, relationship, admin
+ * link and user so My Hierarchy lists it immediately. Failures are logged but
+ * never fail the creation response — Supabase remains the source of truth.
+ */
+function mirrorChildAccountLocally({ targetRole, cloudUserId, account, caller, localParentId, email, fullName, password }) {
+  try {
+    const db = getConn();
+    const parentLocal = resolveLocalParent(db, localParentId);
+    const provider = (account && account.provider_company_id) || caller.localCompanyId || 'default';
+    const username = String(email || '').split('@')[0];
+    const display = String(fullName || username);
+    const passwordHash = require('bcryptjs').hashSync(String(password || ''), 10);
+    db.transaction(() => {
+      if (targetRole === 'sub_agency') {
+        const companyId = `company_${cloudUserId}`;
+        const code = 'SUB-' + String(cloudUserId).replace(/-/g, '').slice(0, 8).toUpperCase();
+        db.run('INSERT OR IGNORE INTO companies (id, name, status) VALUES (?, ?, ?)',
+          [provider, provider === 'default' ? 'Default Provider' : provider, 'ACTIVE']);
+        db.run('INSERT OR IGNORE INTO companies (id, name, status) VALUES (?, ?, ?)',
+          [companyId, display, 'ACTIVE']);
+        db.run('INSERT OR IGNORE INTO agencies (id, company_id, provider_company_id, name, agency_code, status) VALUES (?, ?, ?, ?, ?, ?)',
+          [cloudUserId, companyId, provider, display, code, 'PENDING']);
+        db.run('INSERT OR IGNORE INTO agency_parent_relationships (child_agency_id, parent_agency_id, created_by) VALUES (?, ?, ?)',
+          [cloudUserId, parentLocal, caller.supabaseUserId || null]);
+        const userId = generateId('usr');
+        db.run(`INSERT OR IGNORE INTO users
+          (id, company_id, username, email, password_hash, full_name, role, status,
+           hierarchy_role, must_change_password, supabase_user_id, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 'sub_agency', 1, ?, CURRENT_TIMESTAMP)`,
+          [userId, companyId, username, email, passwordHash, display, 'AGENCY_ADMIN', cloudUserId]);
+        db.run(`INSERT OR IGNORE INTO agency_administrators
+          (id, agency_id, user_id, company_id, role_code, assigned_by, assigned_at, status)
+          VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, 'ACTIVE')`,
+          [generateId('aa'), cloudUserId, userId, companyId, 'AGENCY_ADMIN', caller.supabaseUserId || null]);
+      } else {
+        const companyId = 'cmp_' + String(cloudUserId).replace(/-/g, '');
+        db.run('INSERT OR IGNORE INTO companies (id, name, status) VALUES (?, ?, ?)',
+          [companyId, display, 'ACTIVE']);
+        if (localParentId) {
+          db.run('INSERT OR IGNORE INTO customer_tenant_agencies (company_id, agency_id, provider_company_id, assigned_by) VALUES (?, ?, ?, ?)',
+            [companyId, parentLocal, provider, caller.supabaseUserId || null]);
+          db.run('INSERT OR IGNORE INTO customer_tenant_agency_history (id, company_id, old_agency_id, new_agency_id, changed_by) VALUES (?, ?, NULL, ?, ?)',
+            [generateId('ctah'), companyId, parentLocal, caller.supabaseUserId || null]);
+        }
+        const userId = generateId('usr');
+        db.run(`INSERT OR IGNORE INTO users
+          (id, company_id, username, email, password_hash, full_name, role, status,
+           hierarchy_role, must_change_password, supabase_user_id, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 'customer_tenant', 1, ?, CURRENT_TIMESTAMP)`,
+          [userId, companyId, username, email, passwordHash, display, 'CUSTOMER_ADMIN', cloudUserId]);
+      }
+    });
+  } catch (e) {
+    console.error('[rbac] local mirror of created account failed:', e && e.message ? e.message : String(e));
+  }
+}
+
+/** Generate a strong random password (server-side; 20 chars, 4 classes). */
+function generatePassword() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*?';
+  const bytes = crypto.randomBytes(20);
+  let out = '';
+  for (const b of bytes) out += alphabet[b % alphabet.length];
+  return out;
+}
+
+/** Creation matrix — which hierarchy role may create which child role. */
+const CREATION_MATRIX = Object.freeze({
+  platform: ['agency', 'sub_agency', 'customer_tenant'],
+  agency: ['sub_agency', 'customer_tenant'],
+  sub_agency: ['customer_tenant'],
+  customer_tenant: [],
+});
+
+/**
+ * Validate a creation request against the caller's role + subtree.
+ * The parent agency is ALWAYS the caller's own agency for hierarchy callers
+ * (subtree ownership); a client-supplied parent id must match it or, for a
+ * Sub-Agency creating a customer, be one of its own children.
+ */
+function assertCanCreate(caller, { role: targetRole, parentAgencyId }) {
+  if (!caller || !caller.role) throw new AuthorizationError('Authentication required.');
+  if (!CREATION_MATRIX[caller.role] || !CREATION_MATRIX[caller.role].includes(targetRole)) {
+    throw new AuthorizationError(`Role "${caller.role}" cannot create "${targetRole}" accounts.`);
+  }
+  // The platform operator administers the whole tree.
+  if (caller.role === 'platform') return;
+  if (!caller.localAgencyId) {
+    throw new AuthorizationError('Your account is not linked to an agency.');
+  }
+  // The parent for any hierarchy caller is its own agency (DA) or itself (SA).
+  // A requested parent must be the caller's own agency — anything else is the
+  // #1 privilege-escalation vector and is rejected outright.
+  if (parentAgencyId && String(parentAgencyId) !== String(caller.localAgencyId)) {
+    throw new AuthorizationError('The target parent agency is outside your scope.');
+  }
+}
+
+/**
+ * Create a child account through the trusted provisioning Edge Function.
+ *
+ * `caller` comes from the verified session (hierarchyRole/agencyId claims
+ * proven against the live Supabase profile); intent comes ONLY from the
+ * request body's email/password/targetRole.
+ *
+ * @returns {{ supabaseUserId:string, email:string, username:string,
+ *             role:string, parentAgencyId:string|null, created:boolean }}
+ */
+async function createChildAccount(caller, { email, password, targetRole, displayName, parentAgencyId }) {
+  assertCanCreate(caller, { role: targetRole, parentAgencyId });
+
+  const mail = String(email || '').trim().toLowerCase();
+  const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+  if (!EMAIL_SHAPE.test(mail)) {
+    throw new ValidationError('Account creation failed.', { email: 'A valid email address is required.' });
+  }
+  if (!password || password.length < 10) {
+    throw new ValidationError('Account creation failed.', { password: 'Password must be at least 10 characters.' });
+  }
+
+  const provision = require('./agency-admin-provision');
+  if (!provision.isProvisioningConfigured()) {
+    throw new AppError('Provisioning service not configured', 'PROVISION_NOT_CONFIGURED', 503);
+  }
+  const { getUserAccessToken } = require('../auth/userTokenProvider');
+  const callerJwt = await getUserAccessToken();
+  if (!callerJwt) {
+    throw new AppError('Cannot provision the account: no cloud session.', 'PROVISION_NO_CLOUD_SESSION', 502);
+  }
+  const bearer = `Bearer ${callerJwt}`;
+  const fullName = displayName || mail.split('@')[0];
+  const username = mail.split('@')[0];
+
+  // The Edge Function resolves the parent agency (caller's own verified
+  // agency) and the provider company from TRUSTED Supabase data. A Mother
+  // Company caller may pass an explicit parent (validated there); every other
+  // role's parent is always the caller's own agency and is never taken from
+  // the request.
+  let effectiveParent = caller.localAgencyId;
+  let cloudParentForEdge = null;
+  if (targetRole === 'sub_agency' && caller.role === 'platform') {
+    effectiveParent = parentAgencyId || caller.localAgencyId || null;
+    cloudParentForEdge = effectiveParent && !UUID_RE.test(effectiveParent)
+      ? localIdToCloudUuid(effectiveParent)
+      : effectiveParent;
+  }
+  const result = targetRole === 'sub_agency'
+    ? await provision.provisionSubAgencyAuthUser({
+      email: mail, password, fullName, name: fullName, username,
+      parentAgencyId: cloudParentForEdge, callerJwt: bearer,
+    })
+    : await provision.provisionCustomerAuthUser({ email: mail, password, parentAgencyId: caller.localAgencyId, fullName, username, customerName: fullName, callerJwt: bearer });
+
+  const user = (result && result.user) || {};
+  mirrorChildAccountLocally({
+    targetRole,
+    cloudUserId: user.id,
+    account: result.account,
+    caller,
+    localParentId: targetRole === 'sub_agency' ? effectiveParent : caller.localAgencyId,
+    email: mail,
+    fullName,
+    password,
+  });
+
+  return {
+    supabaseUserId: user.id || null,
+    email: user.email || mail,
+    username: mail,
+    role: targetRole,
+    parentAgencyId: targetRole === 'sub_agency' ? effectiveParent : caller.localAgencyId,
+    created: Boolean(result && result.created),
+  };
+}
+
+module.exports = {
+  // Supabase-backed (authoritative)
+  resolveCallerCloud,
+  readVisibleAgencyIds,
+  readAccessibleCompanyIds,
+  readAccountInfo,
+  // Child account creation (Edge-Function-backed, Supabase-first)
+  CREATION_MATRIX,
+  generatePassword,
+  assertCanCreate,
+  createChildAccount,
   // Legacy (internal only, not for account hierarchy)
   resolveHierarchyRole,
   getVisibleAgencyIds,

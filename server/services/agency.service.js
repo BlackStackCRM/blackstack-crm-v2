@@ -49,6 +49,31 @@ function isMissingArchivedAtColumn(error) {
 }
 
 /**
+ * Read the agency hierarchy from agency_parent_relationships (migration 007)
+ * and return a Map of child_agency_id -> parent_agency_id.
+ *
+ * The agencies table does NOT carry a parent_agency_id column in production
+ * (migration 120 is fresh-supabase-only and must not be run there). Every
+ * hierarchy read/write must go through agency_parent_relationships instead.
+ */
+async function fetchHierarchyMap(supabaseClient) {
+  const { data, error } = await supabaseClient
+    .from('agency_parent_relationships')
+    .select('child_agency_id, parent_agency_id')
+    .limit(100000);
+  if (error) {
+    throw new AppError(error.message || 'Supabase hierarchy query failed', 'SUPABASE_HIERARCHY_QUERY_FAILED', 502);
+  }
+  const map = new Map();
+  for (const rel of (data || [])) {
+    if (rel && rel.child_agency_id && rel.parent_agency_id) {
+      map.set(rel.child_agency_id, rel.parent_agency_id);
+    }
+  }
+  return map;
+}
+
+/**
  * Allowed status transitions.
  *
  * TERMINATED is absorbing: a terminated agency cannot be revived. That is a
@@ -406,121 +431,74 @@ class AgencyService {
     // not as a UUID. Use it directly without localIdToCloudUuid mapping.
     const cloudProviderCompanyId = providerCompanyId;
 
-    // Build the count query — must apply the same base filter as the data query.
-    // Use GET with limit(0), not HEAD: PostgREST omits the error body from a
-    // failing HEAD response, so Supabase-js receives an empty message and
-    // cannot identify an undefined archived_at column to trigger the fallback.
-    // NOTE: build from supabaseClient (never the raw `client` argument — it may
-    // be null on desktop builds, which threw TypeError → HTTP 500 listing error).
-    let countQ = supabaseClient
-      .from('agencies')
-      .select('id', { count: 'exact' })
-      .eq('provider_company_id', cloudProviderCompanyId)
-      .limit(0);
+    // NOTE: agencies.parent_agency_id does not exist in production (migration
+    // 120 is fresh-supabase-only). Hierarchy lives in agency_parent_relationships
+    // (migration 007), so we fetch it there and merge it into each row below.
+    const baseSelect = 'id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at';
 
-    // Build the data query.
-    let q = supabaseClient
-      .from('agencies')
-      .select('id, parent_agency_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at')
-      .eq('provider_company_id', cloudProviderCompanyId)
-      .order('created_at', { ascending: false })
-      .order('id', { ascending: false })
-      .range(off, off + lim - 1);
+    const buildBaseQuery = () => {
+      let q = supabaseClient
+        .from('agencies')
+        .select(baseSelect)
+        .eq('provider_company_id', cloudProviderCompanyId)
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false });
+      if (search) {
+        const ilike = `%${search}%`;
+        q = q.or(`name.ilike.${ilike},agency_code.ilike.${ilike},contact_email.ilike.${ilike},contact_name.ilike.${ilike}`);
+      }
+      if (status) q = q.eq('status', status);
+      if (isActive !== undefined && isActive !== null && isActive !== '') {
+        q = q.eq('is_active', isActive === true || isActive === 'true' || isActive === 1 ? 1 : 0);
+      }
+      return q;
+    };
 
-    // Exclude archived agencies by default (Migration 114 soft-delete model).
-    // archived_at may not exist yet (Migration 114 not applied) — if so, the
-    // filter is silently dropped and all agencies are returned.
-    const excludeArchived = !includeArchived;
+    // Fetch every agency matching the non-hierarchy filters (paginated
+    // internally at 1000). Hierarchy filtering is applied in memory after the
+    // relationships are loaded, because the parent link is not a column on
+    // agencies in production.
+    const fetchAllAgencies = async () => {
+      let q = buildBaseQuery();
+      if (!includeArchived) q = q.is('archived_at', null);
+      const all = [];
+      const PAGE = 1000;
+      let from = 0;
+      let needsRetry = !includeArchived;
+      for (;;) {
+        const { data, error } = await q.range(from, from + PAGE - 1);
+        if (error) {
+          if (needsRetry && isMissingArchivedAtColumn(error)) {
+            q = buildBaseQuery(); // retry without the archived_at filter
+            from = 0;
+            needsRetry = false;
+            continue;
+          }
+          throw new AppError(error.message || 'Supabase agencies query failed', 'SUPABASE_AGENCIES_QUERY_FAILED', 502);
+        }
+        all.push(...(data || []));
+        if ((data || []).length < PAGE) break;
+        from += PAGE;
+      }
+      return all;
+    };
 
-    // Apply optional filters to both queries.
-    if (search) {
-      const ilike = `%${search}%`;
-      countQ = countQ.or(`name.ilike.${ilike},agency_code.ilike.${ilike},contact_email.ilike.${ilike},contact_name.ilike.${ilike}`);
-      q = q.or(`name.ilike.${ilike},agency_code.ilike.${ilike},contact_email.ilike.${ilike},contact_name.ilike.${ilike}`);
-    }
-    if (status) {
-      countQ = countQ.eq('status', status);
-      q = q.eq('status', status);
-    }
-    if (isActive !== undefined && isActive !== null && isActive !== '') {
-      const boolVal = isActive === true || isActive === 'true' || isActive === 1;
-      countQ = countQ.eq('is_active', boolVal ? 1 : 0);
-      q = q.eq('is_active', boolVal ? 1 : 0);
-    }
+    const all = await fetchAllAgencies();
+    const hierarchy = await fetchHierarchyMap(supabaseClient);
+    const merged = all.map(a => ({ ...a, parent_agency_id: hierarchy.get(a.id) || null }));
 
     // Filter by hierarchy level: 'root' = Distribution Agencies only (no parent),
     // 'child' = Sub-Agencies only (has parent), undefined = all agencies.
+    let filtered = merged;
     if (parentAgencyIdFilter === 'root') {
-      countQ = countQ.is('parent_agency_id', null);
-      q = q.is('parent_agency_id', null);
+      filtered = merged.filter(a => !a.parent_agency_id);
     } else if (parentAgencyIdFilter === 'child') {
-      countQ = countQ.not('parent_agency_id', 'is', null);
-      q = q.not('parent_agency_id', 'is', null);
+      filtered = merged.filter(a => a.parent_agency_id);
     }
 
-    // Exclude archived agencies by default (Migration 114 soft-delete model).
-    if (excludeArchived) {
-      countQ = countQ.is('archived_at', null);
-      q = q.is('archived_at', null);
-    }
-
-    const countRes = await countQ;
-    if (countRes.error) {
-      // Retry without archived filter if column doesn't exist (Migration 114 not applied).
-      if (excludeArchived && isMissingArchivedAtColumn(countRes.error)) {
-        countQ = supabaseClient
-          .from('agencies')
-          .select('id', { count: 'exact' })
-          .eq('provider_company_id', cloudProviderCompanyId)
-          .limit(0);
-        const countRes2 = await countQ;
-        if (countRes2.error) throw new AppError(countRes2.error.message || 'Supabase count query failed', 'SUPABASE_COUNT_QUERY_FAILED', 502);
-        const total = countRes2.count || 0;
-        // Rebuild the data query without the archived filter as well.
-        q = supabaseClient
-          .from('agencies')
-          .select('id, parent_agency_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at')
-          .eq('provider_company_id', cloudProviderCompanyId)
-          .order('created_at', { ascending: false })
-          .order('id', { ascending: false })
-          .range(off, off + lim - 1);
-        if (parentAgencyIdFilter === 'root') {
-          q = q.is('parent_agency_id', null);
-        } else if (parentAgencyIdFilter === 'child') {
-          q = q.not('parent_agency_id', 'is', null);
-        }
-        const { data, error } = await q;
-        if (error) throw new AppError(error.message || 'Supabase agencies query failed', 'SUPABASE_AGENCIES_QUERY_FAILED', 502);
-        return { total, agencies: data || [] };
-      }
-      throw new AppError(countRes.error.message || 'Supabase count query failed', 'SUPABASE_COUNT_QUERY_FAILED', 502);
-    }
-    const total = countRes.count || 0;
-
-    const { data, error } = await q;
-    if (error) {
-      // Retry without archived filter if column doesn't exist.
-      if (excludeArchived && isMissingArchivedAtColumn(error)) {
-        q = supabaseClient
-          .from('agencies')
-          .select('id, parent_agency_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at')
-          .eq('provider_company_id', cloudProviderCompanyId)
-          .order('created_at', { ascending: false })
-          .order('id', { ascending: false })
-          .range(off, off + lim - 1);
-        if (parentAgencyIdFilter === 'root') {
-          q = q.is('parent_agency_id', null);
-        } else if (parentAgencyIdFilter === 'child') {
-          q = q.not('parent_agency_id', 'is', null);
-        }
-        const { data: data2, error: error2 } = await q;
-        if (error2) throw new AppError(error2.message || 'Supabase agencies query failed', 'SUPABASE_AGENCIES_QUERY_FAILED', 502);
-        return { total, agencies: data2 || [] };
-      }
-      throw new AppError(error.message || 'Supabase agencies query failed', 'SUPABASE_AGENCIES_QUERY_FAILED', 502);
-    }
-
-    return { total, agencies: data || [] };
+    const total = filtered.length;
+    const agencies = filtered.slice(off, off + lim);
+    return { total, agencies };
   }
 
   /**
@@ -533,28 +511,35 @@ class AgencyService {
       throw new AppError('Supabase not configured', 'SUPABASE_NOT_CONFIGURED', 503);
     }
     const supabaseClient = client || (await this._userScopedClient()) || getSupabaseClient();
+    // NOTE: agencies.parent_agency_id does not exist in production; hierarchy
+    // is read from agency_parent_relationships (migration 007) and merged below.
+    const agencySelect = 'id, company_id, provider_company_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, address, city, state, country, pincode, status, is_active, activated_at, suspended_at, created_at, updated_at';
     let { data, error } = await supabaseClient
       .from('agencies')
-      .select('id, parent_agency_id, company_id, provider_company_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, address, city, state, country, pincode, status, is_active, activated_at, suspended_at, created_at, updated_at')
+      .select(agencySelect)
       .eq('id', id)
       .limit(1);
 
     if (error || !data || data.length === 0) {
       const byCode = await supabaseClient
         .from('agencies')
-        .select('id, parent_agency_id, company_id, provider_company_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, address, city, state, country, pincode, status, is_active, activated_at, suspended_at, created_at, updated_at')
+        .select(agencySelect)
         .eq('agency_code', id)
         .limit(1);
       if (byCode.error) {
         throw new AppError(byCode.error.message || 'Supabase agency lookup failed', 'SUPABASE_AGENCY_LOOKUP_FAILED', 502);
       }
       if (byCode.data && byCode.data[0]) {
-        return byCode.data[0];
+        data = byCode.data;
+      } else {
+        throw new NotFoundError('Agency', id);
       }
-      throw new NotFoundError('Agency', id);
     }
 
-    return data[0];
+    const agency = data[0];
+    const hierarchy = await fetchHierarchyMap(supabaseClient);
+    agency.parent_agency_id = hierarchy.get(agency.id) || null;
+    return agency;
   }
 
   listAdministrators(agencyId) {
@@ -716,19 +701,31 @@ class AgencyService {
       const cloudProviderCompanyId = providerCompanyId;
       const supabaseClient = client || await this._userScopedClient();
 
-      const { data, error } = await supabaseClient
+      // NOTE: agencies.parent_agency_id does not exist in production. Count
+      // root Distribution Agencies as those with no row in
+      // agency_parent_relationships (migration 007); children are the rest.
+      const { data: agencyRows, error: agencyErr } = await supabaseClient
         .from('agencies')
-        .select('status')
+        .select('id, status')
         .eq('provider_company_id', cloudProviderCompanyId)
-        .is('parent_agency_id', null) // root Distribution Agencies only
-        .is('archived_at', null); // exclude archived — matches listing count
-      if (error) throw new AppError(error.message || 'Supabase stats query failed', 'SUPABASE_STATS_QUERY_FAILED', 502);
+        .limit(100000);
+      if (agencyErr) throw new AppError(agencyErr.message || 'Supabase stats query failed', 'SUPABASE_STATS_QUERY_FAILED', 502);
+
+      let childIds;
+      try {
+        const hierarchy = await fetchHierarchyMap(supabaseClient);
+        childIds = new Set(hierarchy.keys());
+      } catch (hErr) {
+        throw new AppError(hErr.message || 'Supabase hierarchy query failed', 'SUPABASE_HIERARCHY_QUERY_FAILED', 502);
+      }
 
       const counts = { PENDING: 0, ACTIVE: 0, SUSPENDED: 0, TERMINATED: 0 };
-      for (const r of (data || [])) {
-        if (counts[r.status] !== undefined) counts[r.status] += 1;
+      let total = 0;
+      for (const r of (agencyRows || [])) {
+        if (childIds.has(r.id)) continue; // sub-agency, not a root Distribution Agency
+        if (r.status && counts[r.status] !== undefined) counts[r.status] += 1;
+        total += 1;
       }
-      const total = Object.values(counts).reduce((a, b) => a + b, 0);
 
       const { count, error: adminErr } = await supabaseClient
         .from('agency_administrators')
@@ -1008,16 +1005,25 @@ class AgencyService {
       cloudParentId = data[0].id;
     }
 
-    // Fetch parent to verify it exists and is not itself a sub-agency
+    // Fetch parent to verify it exists and is not itself a sub-agency.
+    // NOTE: agencies.parent_agency_id does not exist in production; the "is a
+    // sub-agency" check must use agency_parent_relationships (migration 007).
     const { data: parent, error: parentErr } = await supabaseClient
       .from('agencies')
-      .select('id, parent_agency_id, agency_code, provider_company_id, name')
+      .select('id, agency_code, provider_company_id, name')
       .eq('id', cloudParentId)
       .limit(1);
     if (parentErr) throw new AppError(parentErr.message || 'Supabase parent fetch failed', 'SUPABASE_PARENT_FETCH_FAILED', 502);
     if (!parent || !parent[0]) throw new NotFoundError('Parent agency', cloudParentId);
     const parentRow = parent[0];
-    if (parentRow.parent_agency_id) {
+
+    const { data: parentRel, error: parentRelErr } = await supabaseClient
+      .from('agency_parent_relationships')
+      .select('child_agency_id')
+      .eq('child_agency_id', cloudParentId)
+      .limit(1);
+    if (parentRelErr) throw new AppError(parentRelErr.message || 'Supabase parent hierarchy lookup failed', 'SUPABASE_PARENT_HIERARCHY_FAILED', 502);
+    if (parentRel && parentRel[0]) {
       throw new ValidationError('A sub-agency cannot be a parent agency.');
     }
     if (String(parentRow.status || '').toUpperCase() !== 'ACTIVE') {
@@ -1223,19 +1229,21 @@ class AgencyService {
       if (!agencyId) {
         throw new ValidationError('Sub-Agency is required.');
       }
-      // Resolve sub-agency to cloud UUID
+      // Resolve sub-agency to cloud UUID. NOTE: agencies.parent_agency_id
+      // does not exist in production; sub-agency status is verified via
+      // agency_parent_relationships (migration 007).
       const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       let subAgencyLookup;
       if (!uuidRe.test(agencyId)) {
         subAgencyLookup = await supabaseClient
           .from('agencies')
-          .select('id, parent_agency_id, agency_code, provider_company_id, status')
+          .select('id, agency_code, provider_company_id, status')
           .eq('agency_code', agencyId)
           .limit(1);
       } else {
         subAgencyLookup = await supabaseClient
           .from('agencies')
-          .select('id, parent_agency_id, agency_code, provider_company_id, status')
+          .select('id, agency_code, provider_company_id, status')
           .eq('id', agencyId)
           .limit(1);
       }
@@ -1243,12 +1251,8 @@ class AgencyService {
       if (!subAgencyLookup.data || !subAgencyLookup.data[0]) throw new NotFoundError('Sub-Agency', agencyId);
       cloudAgencyId = subAgencyLookup.data[0].id;
 
-      // Verify it IS a sub-agency (has a parent, per hierarchy)
-      if (!subAgencyLookup.data[0].parent_agency_id) {
-        throw new ValidationError('Selected agency is not a sub-agency.');
-      }
-
-      // Resolve the owning Distribution Agency via agency_parent_relationships
+      // Verify it IS a sub-agency (has a parent) and resolve the owning
+      // Distribution Agency via agency_parent_relationships (migration 007).
       const { data: parentRel, error: relError } = await supabaseClient
         .from('agency_parent_relationships')
         .select('parent_agency_id')
@@ -1256,7 +1260,7 @@ class AgencyService {
         .limit(1);
       if (relError) throw new AppError(relError.message || 'Supabase parent relationship lookup failed', 'SUPABASE_PARENT_REL_LOOKUP_FAILED', 502);
       if (!parentRel || !parentRel[0]) {
-        throw new NotFoundError('Parent distribution agency', cloudAgencyId);
+        throw new ValidationError('Selected agency is not a sub-agency.');
       }
       distributionAgencyId = parentRel[0].parent_agency_id;
 

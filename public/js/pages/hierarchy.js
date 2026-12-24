@@ -337,7 +337,13 @@ window.PageModules.hierarchy = {
         ? `Permanently remove “${row.name}” and its administrator accounts? Child entities or dependent administrator records will block removal.`
         : `Remove “${row.name}” from this hierarchy? Its company and CRM records will be retained.`;
       if (!window.confirm(message)) return;
-      await window.API.del(`/agency-control/entities/${encodeURIComponent(id)}?type=${encodeURIComponent(type)}`);
+      // FIX: removal now targets the actual entity route (/agency-control/
+      // sub-agencies/:id or /agency-control/customers/:id). The previous
+      // /agency-control/entities/:id endpoint did not exist and always 404'd.
+      const endpoint = type === 'sub_agency'
+        ? `/agency-control/sub-agencies/${encodeURIComponent(id)}`
+        : `/agency-control/customers/${encodeURIComponent(id)}`;
+      await window.API.del(endpoint);
       this.showToast(`${row.name} was removed.`);
       return this.refresh();
     }

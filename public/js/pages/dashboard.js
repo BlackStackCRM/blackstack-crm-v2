@@ -86,9 +86,11 @@ window.PageModules.dashboard = {
           <div id="action-center-preview" class="divide-y divide-outline-variant/30"></div>
         </div>
       </div>
+      ${this.hierarchySectionHtml()}
     `;
 
     this.bindEvents();
+    this.bindHierarchySection();
     this.load();
 
     this.intervalId = setInterval(() => this.load(true), 60000);
@@ -340,5 +342,89 @@ window.PageModules.dashboard = {
       // reference in /ai/action-center) stayed invisible.
       return { failed: true, error: (e && e.message) || 'unknown' };
     }
+  },
+
+  /**
+   * FIX (DA dashboard options missing): Sub-Agencies + Customer/Tenants quick
+   * panel with working Create actions for authorized Distribution Agency (and
+   * Mother Company) administrators. Rendered only when the server-granted
+   * permission list carries the corresponding agency_control.* codes — no
+   * per-agency grants are needed because the codes arrive deterministically
+   * from the cloud role baseline (auth/rolePermissions → JWT → /auth/profile
+   * → crm_user.permissions). Sub-Agencies see customer-only actions;
+   * Customer/Tenants see no panel at all.
+   */
+  hierarchySectionHtml() {
+    const RP = window.RolePermissions;
+    if (!RP) return '';
+    const canSub = RP.canManageSubAgencies();
+    const canCust = RP.canManageCustomers();
+    if (!canSub && !canCust) return '';
+    return `
+      <div id="dash-hierarchy" class="mt-stack-lg grid grid-cols-1 ${canSub && canCust ? 'lg:grid-cols-2' : ''} gap-stack-md">
+        ${canSub ? `
+        <div class="bg-surface-container-lowest rounded-xl border border-outline-variant/30">
+          <div class="flex items-center justify-between p-container-padding border-b border-outline-variant/30">
+            <h2 class="font-h3 text-h3 text-on-surface">Sub-Agencies</h2>
+            <div class="flex items-center gap-stack-sm">
+              ${RP.canCreateSubAgency() ? '<button id="dash-create-sub" class="rounded-lg bg-primary text-on-primary px-4 py-2 text-body-sm font-medium">Create Sub-Agency</button>' : ''}
+              <a href="#hierarchy" class="text-secondary font-body-sm text-body-sm hover:underline">Manage</a>
+            </div>
+          </div>
+          <div id="dash-sub-list" class="p-container-padding text-body-sm text-on-surface-variant">Loading…</div>
+        </div>` : ''}
+        ${canCust ? `
+        <div class="bg-surface-container-lowest rounded-xl border border-outline-variant/30">
+          <div class="flex items-center justify-between p-container-padding border-b border-outline-variant/30">
+            <h2 class="font-h3 text-h3 text-on-surface">Customer / Tenants</h2>
+            <div class="flex items-center gap-stack-sm">
+              ${RP.canCreateCustomer() ? '<button id="dash-create-cust" class="rounded-lg bg-primary text-on-primary px-4 py-2 text-body-sm font-medium">Create Customer / Tenant</button>' : ''}
+              <a href="#hierarchy" class="text-secondary font-body-sm text-body-sm hover:underline">Manage</a>
+            </div>
+          </div>
+          <div id="dash-cust-list" class="p-container-padding text-body-sm text-on-surface-variant">Loading…</div>
+        </div>` : ''}
+      </div>
+    `;
+  },
+
+  async bindHierarchySection() {
+    if (!document.getElementById('dash-hierarchy')) return;
+    document.getElementById('dash-create-sub')?.addEventListener('click', () => {
+      const h = window.PageModules && window.PageModules.hierarchy;
+      if (h && typeof h.openCreateModal === 'function') h.openCreateModal('sub_agency');
+      else location.hash = 'hierarchy';
+    });
+    document.getElementById('dash-create-cust')?.addEventListener('click', () => {
+      const h = window.PageModules && window.PageModules.hierarchy;
+      if (h && typeof h.openCreateModal === 'function') h.openCreateModal('customer_tenant');
+      else location.hash = 'hierarchy';
+    });
+    const subList = document.getElementById('dash-sub-list');
+    const custList = document.getElementById('dash-cust-list');
+    if (subList) {
+      try {
+        const res = await window.API.get('/agency-control/sub-agencies', {}, { silent: true });
+        const items = (res && (res.items || (res.data && res.data.items))) || [];
+        subList.innerHTML = items.length
+          ? items.slice(0, 5).map((a) => `<div class="py-1">${this.escapeHtml(a.name || a.email || a.id)}</div>`).join('')
+          : 'No sub-agencies yet. Use “Create Sub-Agency” to add the first one.';
+      } catch { subList.textContent = 'Sub-agencies are unavailable right now.'; }
+    }
+    if (custList) {
+      try {
+        const res = await window.API.get('/agency-control/customers', {}, { silent: true });
+        const items = (res && (res.items || (res.data && res.data.items))) || [];
+        custList.innerHTML = items.length
+          ? items.slice(0, 5).map((c) => `<div class="py-1">${this.escapeHtml(c.name || c.email || c.id)}</div>`).join('')
+          : 'No customer tenants yet. Use “Create Customer / Tenant” to add the first one.';
+      } catch { custList.textContent = 'Customer / tenants are unavailable right now.'; }
+    }
+  },
+
+  escapeHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>\"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[ch]));
   },
 };

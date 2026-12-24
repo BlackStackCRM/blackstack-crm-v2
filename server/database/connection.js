@@ -295,10 +295,15 @@ function _liveConnections() {
 
 module.exports = {
   DatabaseConnection,
+  ConnectionAdapter,
+  _OPEN_CONNECTIONS,
+  _LIVE,
   _openedConnections,
   _liveConnections,
   _pathDrift,
   _boundDbPath,
   _isRebindSafe,
+  _resolveDbPath,
+  _releasePath,
 };
 

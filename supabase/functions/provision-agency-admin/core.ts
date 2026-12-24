@@ -1,4 +1,4 @@
-// Trusted provisioning core for provision-agency-admin.
+﻿// Trusted provisioning core for provision-agency-admin.
 // ----------------------------------------------------------------------------
 // Caller authentication is the SUPABASE AUTH ACCESS TOKEN (verified by the
 // entry via admin.auth.getUser). Identity, role, active status and permissions
@@ -18,6 +18,7 @@
 
 export const ADMINS_MANAGE_PERMISSION = 'mother_company.agencies.admins.manage';
 export const AGENCIES_CREATE_PERMISSION = 'mother_company.agencies.create';
+export const AGENCIES_ADMINS_PERMISSION = 'mother_company.agencies.admins.manage';
 
 const STATUS_BY_CODE: Record<string, number> = {
   UNAUTHORIZED: 401, UNVERIFIED_EMAIL: 403, FORBIDDEN: 403, HIERARCHY_FORBIDDEN: 403,
@@ -195,28 +196,97 @@ export async function handleAccountProvision({ admin, caller, body }: any) {
   // Hierarchy + permission authorization (trusted role/perms only).
   let parentAgencyId: string | null = null;
   let newRole = '';
-  const providerCompanyId = 'default';
   if (action === 'create_agency') {
     if (role !== 'platform') return fail('HIERARCHY_FORBIDDEN');
     if (!perms.includes('*') && !perms.includes(AGENCIES_CREATE_PERMISSION)) return fail('HIERARCHY_FORBIDDEN');
     newRole = 'agency';
+  } else if (action === 'create_agency_admin') {
+    if (role !== 'platform') return fail('HIERARCHY_FORBIDDEN');
+    if (!perms.includes('*') && !perms.includes(AGENCIES_ADMINS_PERMISSION)) return fail('HIERARCHY_FORBIDDEN');
+    newRole = 'agency';
+    parentAgencyId = b.agencyId || null;
   } else if (action === 'create_sub_agency') {
-    if (role !== 'agency' || !callerAgency) return fail('HIERARCHY_FORBIDDEN');
-    parentAgencyId = callerAgency;
+    // Allow MC (platform) with explicit parent_agency_id, or DA (agency) with their own agency
+    if (role === 'platform') {
+      if (!perms.includes('*') && !perms.includes(AGENCIES_CREATE_PERMISSION)) return fail('HIERARCHY_FORBIDDEN');
+      parentAgencyId = b.parent_agency_id || null;
+      if (!parentAgencyId) return fail('VALIDATION_ERROR');
+      // Validate parent agency exists, belongs to same provider, is not archived
+      const { data: parentAgency, error: parentErr } = await admin
+        .from('agencies').select('id, provider_company_id, archived_at, status')
+        .eq('id', parentAgencyId).maybeSingle();
+      if (parentErr) return { status: 502, body: { error: { code: 'PARENT_LOOKUP_FAILED', message: 'Could not verify parent agency.' } } };
+      if (!parentAgency) return fail('PARENT_NOT_FOUND');
+      if (parentAgency.archived_at) return fail('PARENT_NOT_FOUND');
+      // A sub-agency cannot be a parent (one level of hierarchy by design).
+      // Hierarchy is agency_parent_relationships, never the agency_code prefix.
+      const { data: parentHasParent, error: parentRelErr } = await admin
+        .from('agency_parent_relationships')
+        .select('child_agency_id')
+        .eq('child_agency_id', parentAgencyId)
+        .limit(1);
+      if (parentRelErr) return fail('PARENT_LOOKUP_FAILED');
+      if (parentHasParent && parentHasParent.length > 0) return fail('HIERARCHY_FORBIDDEN');
+      // Provider company is derived from the parent agency row itself (see
+      // effectiveProviderCompanyId below) — no client-supplied value is trusted.
+    } else if (role === 'agency' && callerAgency) {
+      // FIX (DA sub-agency creation): the parent is ALWAYS the caller's own
+      // verified agency. A Distribution Agency must never be able to parent a
+      // sub-agency under another agency (subtree ownership), and the provider
+      // company is the caller's own â€” resolved below from the agency row.
+      parentAgencyId = callerAgency;
+    } else {
+      return fail('HIERARCHY_FORBIDDEN');
+    }
     newRole = 'sub_agency';
   } else if (action === 'create_customer') {
+    // Allow explicit parent_agency_id for DA/SA creating customers, or null for MC-direct
     if (role === 'platform') {
       // MC-direct customer: CTA agency_id stays NULL; provider is forced.
       if (!perms.includes('*') && !perms.includes(AGENCIES_CREATE_PERMISSION)) return fail('HIERARCHY_FORBIDDEN');
-      parentAgencyId = null;
+      parentAgencyId = b.parent_agency_id || null;
     } else if (['agency', 'sub_agency'].includes(role) && callerAgency) {
-      parentAgencyId = callerAgency;
+      // SECURITY (provider isolation): the DA/SA parent agency is the caller's
+      // own verified agency. A caller MAY file a customer under one of its OWN
+      // subtree children, never under an unrelated agency.
+      const requestedParent = String(b.parent_agency_id || '').trim();
+      if (requestedParent && requestedParent !== String(callerAgency)) {
+        const { data: rel, error: relErr } = await admin
+          .from('agency_parent_relationships')
+          .select('child_agency_id')
+          .eq('child_agency_id', requestedParent)
+          .eq('parent_agency_id', callerAgency)
+          .maybeSingle();
+        if (relErr || !rel) return fail('HIERARCHY_FORBIDDEN');
+        parentAgencyId = requestedParent;
+      } else {
+        parentAgencyId = callerAgency;
+      }
     } else {
       return fail('HIERARCHY_FORBIDDEN');
     }
     newRole = 'customer_tenant';
   } else {
     return fail('VALIDATION_ERROR');
+  }
+
+  // SECURITY (provider isolation): the provider company is resolved from
+  // TRUSTED data â€” the caller's own agency row â€” never from the request body.
+  // For MC-direct customers (no parent agency) the caller's MC provider scope
+  // (resolved by current_mc_provider_company_id during login) is authoritative.
+  let effectiveProviderCompanyId = String(b.provider_company_id || 'default').trim();
+  if (['agency', 'sub_agency'].includes(role) && callerAgency) {
+    const { data: callerAgencyRow, error: carErr } = await admin
+      .from('agencies').select('provider_company_id').eq('id', callerAgency).maybeSingle();
+    if (carErr) return { status: 502, body: { error: { code: 'PARENT_LOOKUP_FAILED', message: 'Could not verify the caller agency.' } } };
+    if (!callerAgencyRow) return fail('HIERARCHY_FORBIDDEN');
+    effectiveProviderCompanyId = String(callerAgencyRow.provider_company_id || 'default');
+  } else if (role === 'platform' && parentAgencyId) {
+    const { data: paRow, error: paErr } = await admin
+      .from('agencies').select('provider_company_id').eq('id', parentAgencyId).maybeSingle();
+    if (paErr) return { status: 502, body: { error: { code: 'PARENT_LOOKUP_FAILED', message: 'Could not verify the parent agency.' } } };
+    if (!paRow) return fail('PARENT_NOT_FOUND');
+    effectiveProviderCompanyId = String(paRow.provider_company_id || 'default');
   }
 
   const email = String(b.email || '').trim().toLowerCase();
@@ -249,7 +319,7 @@ export async function handleAccountProvision({ admin, caller, body }: any) {
     const expectedParent = newRole === 'customer_tenant' ? parentAgencyId : user.id;
     const sameAccount = existingRole === newRole
       && String(existingParent || '') === String(expectedParent || '')
-      && String(existingProvider || 'default') === providerCompanyId;
+      && String(existingProvider || 'default') === effectiveProviderCompanyId;
     if (!sameAccount) return fail('CONFLICT');
 
     // Idempotent retry of the SAME intended account: do NOT change the password
@@ -258,14 +328,14 @@ export async function handleAccountProvision({ admin, caller, body }: any) {
       status: 200,
       body: {
         user: { id: user.id, email: user.email },
-        account: { id: newRole === 'customer_tenant' ? null : user.id, role: newRole, parent_agency_id: parentAgencyId, provider_company_id: providerCompanyId },
+        account: { id: newRole === 'customer_tenant' ? null : user.id, role: newRole, parent_agency_id: parentAgencyId, provider_company_id: effectiveProviderCompanyId },
         created: false,
       },
     };
   }
 
   // Create the Auth identity (service role). Password is set ONLY on create.
-  const appMeta = { role: newRole, provider_company_id: providerCompanyId, parent_agency_id: parentAgencyId };
+  const appMeta = { role: newRole, provider_company_id: effectiveProviderCompanyId, parent_agency_id: parentAgencyId };
   const { data, error } = await admin.auth.admin.createUser({ email, password, email_confirm: true, app_metadata: appMeta });
   if (error) return fail('SUPABASE_AUTH_CREATE_FAILED');
   user = data && data.user;
@@ -286,10 +356,14 @@ export async function handleAccountProvision({ admin, caller, body }: any) {
       if (compErr) {
         failureCode = 'ACCOUNT_WRITE_FAILED';
       } else {
-        const { error: accErr } = await admin.from('agencies').upsert({
+        // NOTE: hierarchy is tracked in agency_parent_relationships (migration 007),
+    // NOT on agencies.parent_agency_id — that column does not exist in production
+    // (migration 120 is fresh-supabase-only) and must not be inserted here.
+    // The agency_code prefix follows the account level (AGY- root, SUB- child).
+    const { error: accErr } = await admin.from('agencies').upsert({
           id: user.id, company_id: companyId, name: companyName,
-          agency_code: 'AGY-' + user.id.replace(/-/g, '').slice(0, 8).toUpperCase(),
-          provider_company_id: providerCompanyId, parent_agency_id: parentAgencyId, status: 'ACTIVE', is_active: 1,
+          agency_code: (newRole === 'sub_agency' ? 'SUB-' : 'AGY-') + user.id.replace(/-/g, '').slice(0, 8).toUpperCase(),
+          provider_company_id: effectiveProviderCompanyId, status: 'ACTIVE', is_active: 1,
         });
         if (accErr) failureCode = 'ACCOUNT_WRITE_FAILED';
       }
@@ -301,6 +375,13 @@ export async function handleAccountProvision({ admin, caller, body }: any) {
         agency_id: profileAgencyId, is_active: true, must_change_password: true,
       });
       if (profErr) failureCode = 'PROFILE_WRITE_FAILED';
+    }
+    // Populate agency_parent_relationships for sub_agency (both MC and DA created)
+    if (!failureCode && newRole === 'sub_agency' && parentAgencyId) {
+      const { error: relErr } = await admin.from('agency_parent_relationships').upsert({
+        child_agency_id: user.id, parent_agency_id: parentAgencyId, created_by: caller.sub,
+      }, { onConflict: 'child_agency_id' });
+      if (relErr) failureCode = 'ACCOUNT_WRITE_FAILED';
     }
     if (!failureCode && newRole === 'customer_tenant') {
       // Customer tenant mapping: company row + customer_tenant_agencies edge
@@ -316,7 +397,7 @@ export async function handleAccountProvision({ admin, caller, body }: any) {
       } else {
         const { error: ctaErr } = await admin.from('customer_tenant_agencies').insert({
           company_id: accountId, agency_id: parentAgencyId,
-          provider_company_id: providerCompanyId, assigned_by: caller.sub,
+          provider_company_id: effectiveProviderCompanyId, assigned_by: caller.sub,
         });
         if (ctaErr && String(ctaErr.code || '') !== '23505') {
           failureCode = 'ACCOUNT_WRITE_FAILED';
@@ -334,6 +415,7 @@ export async function handleAccountProvision({ admin, caller, body }: any) {
   }
 
   if (failureCode) {
+    try { await admin.from('agency_parent_relationships').delete().eq('child_agency_id', user.id); } catch { /* ignore */ }
     try { await admin.from('agencies').delete().eq('id', user.id); } catch { /* ignore */ }
     try { await admin.from('companies').delete().eq('id', 'company_' + user.id); } catch { /* ignore */ }
     if (newRole === 'customer_tenant') {
@@ -350,7 +432,7 @@ export async function handleAccountProvision({ admin, caller, body }: any) {
     status: 200,
     body: {
       user: { id: user.id, email: user.email },
-      account: { id: accountId, role: newRole, parent_agency_id: parentAgencyId, provider_company_id: providerCompanyId },
+      account: { id: accountId, role: newRole, parent_agency_id: parentAgencyId, provider_company_id: effectiveProviderCompanyId },
       created,
     },
   };

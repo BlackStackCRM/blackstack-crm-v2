@@ -4,9 +4,9 @@
  *
  * Validates a built release directory the way a real update feed and client
  * would, without needing the feed itself:
- *   - all expected artifacts present (installer, latest.yml, blockmap, app-update.yml)
- *   - latest.yml version matches the intended release
- *   - latest.yml sha512/size match the ACTUAL installer bytes
+ *   - all expected artifacts present (installer, stable.yml, blockmap, app-update.yml)
+ *   - stable.yml version matches the intended release
+ *   - stable.yml sha512/size match the ACTUAL installer bytes
  *   - packaged app-update.yml declares the intended provider and has no staging leak
  *   - Authenticode status of the installer
  *   - the updater cache dir is separate from the database
@@ -38,16 +38,16 @@ if (!fs.existsSync(DIR)) { console.error(`no such release dir: ${DIR}`); process
 console.log('\n## Artifact completeness');
 const entries = fs.readdirSync(DIR);
 const installer = entries.find((f) => /^BlackStack.*Setup.*\.exe$/i.test(f));
-const latestYml = entries.find((f) => /^latest\.yml$/i.test(f));
+const stableYml = entries.find((f) => /^stable\.yml$/i.test(f));
 const blockmap = entries.find((f) => f.endsWith('.blockmap'));
 const auy = path.join(DIR, 'win-unpacked', 'resources', 'app-update.yml');
 
 assert(!!installer, 'installer present', installer || 'MISSING');
-assert(!!latestYml, 'latest.yml present', latestYml || 'MISSING');
+assert(!!stableYml, 'stable.yml present', stableYml || 'MISSING');
 assert(!!blockmap, 'blockmap present (read the real generated filename)', blockmap || 'MISSING');
 assert(fs.existsSync(auy), 'packaged app-update.yml present');
 
-if (!installer || !latestYml) { console.log('\ncannot continue without installer + latest.yml'); process.exit(1); }
+if (!installer || !stableYml) { console.log('\ncannot continue without installer + stable.yml'); process.exit(1); }
 
 const exePath = path.join(DIR, installer);
 const bytes = fs.readFileSync(exePath);
@@ -63,16 +63,16 @@ console.log(`  sha512   : ${sha512.slice(0, 48)}...`);
 
 // ── metadata consistency ────────────────────────────────────────────────────
 console.log('\n## Update metadata consistency');
-const yml = fs.readFileSync(path.join(DIR, latestYml), 'utf8');
+const yml = fs.readFileSync(path.join(DIR, stableYml), 'utf8');
 const ymlVersion = (yml.match(/^version:\s*(\S+)/m) || [])[1];
 const ymlSha512 = (yml.match(/^\s*sha512:\s*(\S+)/m) || [])[1];
 const ymlSize = Number((yml.match(/^\s*size:\s*(\d+)/m) || [])[1]);
 const ymlPath = (yml.match(/^path:\s*(\S+)/m) || [])[1];
 
-console.log(`  latest.yml version : ${ymlVersion}`);
-console.log(`  latest.yml path    : ${ymlPath}`);
-console.log(`  latest.yml size    : ${ymlSize}`);
-console.log(`  latest.yml sha512  : ${String(ymlSha512).slice(0, 48)}...`);
+console.log(`  stable.yml version : ${ymlVersion}`);
+console.log(`  stable.yml path    : ${ymlPath}`);
+console.log(`  stable.yml size    : ${ymlSize}`);
+console.log(`  stable.yml sha512  : ${String(ymlSha512).slice(0, 48)}...`);
 
 if (EXPECT) assert(ymlVersion === EXPECT, 'metadata version matches the release', `${ymlVersion} == ${EXPECT}`);
 assert(ymlSize === size, 'metadata size matches the real installer', `${ymlSize} == ${size}`);

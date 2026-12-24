@@ -233,6 +233,16 @@ class ReportingRepository extends AccountingBaseRepository {
       params.push(`%${options.billNumber}%`);
     }
 
+    if (options.customer_id) {
+      where.push('b.contact_id = ?');
+      params.push(options.customer_id);
+    }
+
+    if (options.status) {
+      where.push('b.status = ?');
+      params.push(options.status);
+    }
+
     const whereStr = where.join(' AND ');
     const sortCol = this._safeSortColumn(options.sortBy || 'issue_date');
     const sortDir = options.sortDir || 'DESC';

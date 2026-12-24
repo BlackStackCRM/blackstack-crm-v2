@@ -140,6 +140,16 @@ app.get('/ready', (req, res) => {
   }
 });
 
+app.get('/db-status', (req, res) => {
+  try {
+    const { getConnectionStatus } = require('./utils/db');
+    const status = getConnectionStatus();
+    res.json({ success: true, data: { connections: status } });
+  } catch (err) {
+    res.status(500).json({ success: false, error: { code: 'INTERNAL', message: err.message } });
+  }
+});
+
 // --- Retry worker (background cloud sync retry) ---
 const { startRetryWorker } = require('./services/retry-worker');
 
@@ -168,10 +178,10 @@ app.use('/api', (req, res, next) => {
 });
 
 app.use('/api/auth', authRoutes);
-// Supabase-first account provisioning (trusted Edge Function; anon key only).
-app.use('/api/provision', require('./routes/provisioning'));
 // Mother Company Control Dashboard — Phase 1
 app.use('/api/mother-company', motherCompanyRoutes);
+// Agency Self-Service Provisioning (DA/SA create sub-agencies & customer tenants)
+app.use('/api/agency', require('./routes/agencySelfService'));
 // PHASE 1 (old account architecture removal): the Mother Company and
 // Agency Control routers have been retired. Wallet and subscription/billing
 // routers remain (protected CRM billing surface).
@@ -212,6 +222,12 @@ app.use('/api', require('./routes/rbac'));
 // /api/agency-control/my-context — profile.js called the removed router and
 // every agency user got a 404).
 app.use('/api/agency', require('./routes/agencyContext'));
+// FIX (DA sub-agency/customer management): restore the Agency Control router —
+// the My Hierarchy page and the agency-control page list/manage sub-agencies
+// and customer tenants through it (GET/POST /api/agency-control/sub-agencies,
+// /customers, ...). Authorization uses the agency_control.* permission codes
+// via requirePermission; tenant scoping happens inside the service.
+app.use('/api/agency-control', require('./routes/agencyControl'));
 // Compat alias: the frontend still references the old path; serve the new
 // handler under it so no stale client breaks. Express router handles the
 // request directly with its own auth middleware.
@@ -276,21 +292,55 @@ app.use((req, res) => {
 // Global unhandled rejection and uncaught exception handlers — the server must
 // never die silently on a 4xx/5xx API error. Any handler here logs the full
 // stack and sends a structured error so the root cause is visible.
+let _serverShuttingDown = false;
+
+async function initiateServerShutdown(reason, err) {
+  if (_serverShuttingDown) return;
+  _serverShuttingDown = true;
+  console.error('[SERVER FATAL] Initiating graceful shutdown:', reason, err && err.message);
+
+  // Stop accepting new requests
+  const httpServer = getHttpServer();
+  if (httpServer) {
+    httpServer.close(() => {});
+  }
+
+  // Stop background workers (await for clean shutdown)
+  try {
+    const { stopRetryWorkerAndWait } = require('./services/retry-worker');
+    await stopRetryWorkerAndWait();
+  } catch { /* worker may not have been started */ }
+  try {
+    const { stopSubscriptionRenewalWorkerAndWait } = require('./services/subscriptionRenewalWorker');
+    await stopSubscriptionRenewalWorkerAndWait();
+  } catch { /* worker may not have been started */ }
+
+  // Close all SQLite connections
+  try {
+    const { closeAllConnections } = require('./utils/db');
+    await closeAllConnections();
+  } catch { /* already closed */ }
+
+  console.log('[SERVER FATAL] All resources released. Exiting.');
+  process.exit(1);
+}
+
 process.on('unhandledRejection', (reason, promise) => {
   console.error('[UNHANDLED_REJECTION]', {
     reason: reason && reason.message ? reason.message : String(reason),
     stack: reason && reason.stack,
     promise: promise && promise.toString ? promise.toString() : String(promise),
   });
+  // Unhandled rejection indicates a bug - initiate graceful shutdown
+  initiateServerShutdown('unhandled-rejection', reason instanceof Error ? reason : new Error(String(reason)));
 });
 process.on('uncaughtException', (err) => {
   console.error('[UNCAUGHT_EXCEPTION]', {
     message: err && err.message ? err.message : String(err),
     stack: err && err.stack,
   });
-  // An uncaught exception can leave process state inconsistent. Fail closed;
-  // Electron/service supervision can restart the application cleanly.
-  process.exit(1);
+  // Uncaught exception leaves process in undefined state - must shut down
+  initiateServerShutdown('uncaught-exception', err);
 });
 app.use((err, req, res, next) => {
   // PHASE 3 STEP 3C (CRM-05): the constraint mapping now lives in
@@ -343,7 +393,7 @@ app.use((err, req, res, next) => {
   // surfaced (SUPABASE_* / AGENCY_SYNC_REQUIRED / IDENTITY_MISMATCH); raw or
   // unknown errors (e.g. SQLite messages that may contain SQL) stay masked. The
   // stack trace remains server-side (dev only). Login (<500) semantics untouched.
-  const SAFE_5XX_CODE = /^(SUPABASE_|AGENCY_SYNC_REQUIRED$|IDENTITY_MISMATCH$)/;
+  const SAFE_5XX_CODE = /^(SUPABASE_|AGENCY_SYNC_REQUIRED$|IDENTITY_MISMATCH$|ACCOUNT_WRITE_FAILED$|PROFILE_WRITE_FAILED$|PROVISION_)/;
   const canSurface5xx = status >= 500 && !isDev && err && typeof err.code === 'string'
     && SAFE_5XX_CODE.test(err.code) && typeof err.message === 'string' && err.message.length > 0;
   const message = status >= 500 && !isDev
@@ -375,6 +425,9 @@ app.use((err, req, res, next) => {
 
 const PORT = process.env.PORT || 3000;
 
+// Fallback ports for desktop mode (matching DESKTOP_PORT_FALLBACKS in electron/server-host.js)
+const DESKTOP_PORT_FALLBACKS = [34567, 34568, 34569, 34570, 34571, 34572];
+
 // SERVER BINDING (spec §20):
 //   The desktop app must never expose the CRM on the LAN.
 //   - When BLACKSTACK_DESKTOP=1 (set by electron/main.js), bind to 127.0.0.1
@@ -385,37 +438,88 @@ const HOST = process.env.BLACKSTACK_DESKTOP === '1' ? '127.0.0.1' : undefined;
 
 let server;
 
-/** Start listening; resolves with the http.Server so the Electron host can stop it cleanly. */
-function listenOnce(port, host) {
+/**
+ * Attempts to bind to a port atomically.
+ * Returns the bound server on success, or throws on error (including EADDRINUSE).
+ * This avoids the check-then-bind race condition.
+ */
+function tryListenOnce(port, host) {
   return new Promise((resolve, reject) => {
-    const srv = host ? app.listen(port, host, () => resolve(srv)) : app.listen(port, () => resolve(srv));
-    srv.on('error', reject);
-    // Phase D: expose the http.Server instance so the auto-updater can close it
-    // gracefully before quitAndInstall() (avoiding file locks).
-    setHttpServer(srv);
+    const srv = host ? app.listen(port, host) : app.listen(port);
+    srv.once('error', reject);
+    srv.once('listening', () => {
+      // Phase D: expose the http.Server instance so the auto-updater can close it
+      // gracefully before quitAndInstall() (avoiding file locks).
+      setHttpServer(srv);
+      resolve(srv);
+    });
   });
 }
 
-// PHASE 1 DATA-SAFETY STARTUP FLOW:
-//   existing db detected -> verified backup -> idempotent migrations
-//   (tracked in schema_migrations; never resets/recreates the database)
-//   -> integrity check -> start CRM. On failure: restore verified backup.
-//
-// Stale-lock policy (Phase 1 hardening):
-//   - Lock with a LIVE owner: RECOVERY_REQUIRED -> hard exit (safe block).
-//   - Stale lock (owner provably dead): runSafeMigrations recovers it and
-//     proceeds safely — a crashed server must not permanently brick startup.
-runSafeMigrations({ backup: process.env.MIGRATION_BACKUP !== 'false', recoverStaleLock: true }).then((result) => {
-  if (result.status !== 'OK') {
-    console.error('[startup] Safe migration returned:', result.status, '-', result.message || '');
-    if (result.status === 'RECOVERY_REQUIRED' || result.status.startsWith('ABORTED')) {
-      // Do NOT start with an unknown database state and do NOT delete anything.
-      console.error('[startup] Recovery required. Database left untouched. Restore the latest verified backup via POST /api/datasafety/backups/restore, then restart.');
-      process.exit(1);
+/**
+ * Tries to bind to a port, with atomic fallback on EADDRINUSE.
+ * Returns the bound server and the actual port used.
+ */
+async function listenWithFallback(initialPort, host) {
+  let port = initialPort;
+  let lastError = null;
+
+  // Try the initial port first
+  try {
+    const srv = await tryListenOnce(port, host);
+    return { server: srv, port, fellBack: false };
+  } catch (err) {
+    lastError = err;
+    if (err.code !== 'EADDRINUSE' && err.code !== 'EACCES') {
+      throw err; // Non-retryable error
     }
-    // MIGRATION_FAILED / INTEGRITY_FAILURE without rollback: stop, never continue destructively.
-    process.exit(1);
   }
+
+  // If desktop mode, try documented fallbacks
+  if (process.env.BLACKSTACK_DESKTOP === '1') {
+    console.error(`[startup] Port ${port} is already in use (EADDRINUSE) — trying documented fallbacks.`);
+    for (const fallbackPort of DESKTOP_PORT_FALLBACKS) {
+      if (fallbackPort === initialPort) continue;
+      try {
+        const srv = await tryListenOnce(fallbackPort, host);
+        console.log(`[startup] Fallback selected: port ${fallbackPort}`);
+        return { server: srv, port: fallbackPort, fellBack: true };
+      } catch (err) {
+        lastError = err;
+        if (err.code !== 'EADDRINUSE' && err.code !== 'EACCES') {
+          throw err; // Non-retryable error
+        }
+      }
+    }
+  }
+
+  // All ports exhausted
+  throw lastError || new Error('No free port available');
+}
+
+let currentPort = PORT;
+
+// PHASE 1 DATA-SAFETY STARTUP FLOW:
+  //   existing db detected -> verified backup -> idempotent migrations
+  //   (tracked in schema_migrations; never resets/recreates the database)
+  //   -> integrity check -> start CRM. On failure: restore verified backup.
+  //
+  // Stale-lock policy (Phase 1 hardening):
+  //   - Lock with a LIVE owner: RECOVERY_REQUIRED -> hard exit (safe block).
+  //   - Stale lock (owner provably dead): runSafeMigrations recovers it and
+  //     proceeds safely — a crashed server must not permanently brick startup.
+  runSafeMigrations({ backup: process.env.MIGRATION_BACKUP !== 'false', recoverStaleLock: true }).then((result) => {
+    if (result.status !== 'OK') {
+      console.error('[startup] Safe migration returned:', result.status, '-', result.message || '');
+      if (result.status === 'RECOVERY_REQUIRED' || result.status.startsWith('ABORTED')) {
+        // Do NOT start with an unknown database state and do NOT delete anything.
+        console.error('[startup] Recovery required. Database left untouched. Restore the latest verified backup via POST /api/datasafety/backups/restore, then restart.');
+        // T-04: Throw error instead of process.exit(1) to allow Electron/launcher to handle
+        throw new Error('MIGRATION_RECOVERY_REQUIRED: ' + (result.message || 'Unknown migration error'));
+      }
+      // MIGRATION_FAILED / INTEGRITY_FAILURE without rollback: stop, never continue destructively.
+      throw new Error('MIGRATION_FAILED: ' + (result.message || 'Migration failed'));
+    }
   // Bootstrap runs AFTER migrations and BEFORE startServer in BOTH demo and
   // production. In production it creates the Mother Company admin mirror row
   // (idempotent, credential-free) so a cloud-verified login resolves locally on
@@ -429,9 +533,13 @@ runSafeMigrations({ backup: process.env.MIGRATION_BACKUP !== 'false', recoverSta
   const { startSubscriptionRenewalWorker } = require('./services/subscriptionRenewalWorker');
   startSubscriptionRenewalWorker();
   const startServer = () => {
-    listenOnce(PORT, HOST)
-      .then((srv) => {
+    listenWithFallback(PORT, HOST)
+      .then(({ server: srv, port, fellBack }) => {
         server = srv;
+        currentPort = port;
+        if (fellBack) {
+          process.env.PORT = String(port);
+        }
         // PHASE 4 PERF FIX 6 (audit REL-2): keepAliveTimeout must EXCEED the
         // client's request timeout (30 s) so Node does not close a keep-alive
         // socket at exactly the moment the client is still awaiting a response
@@ -440,15 +548,13 @@ runSafeMigrations({ backup: process.env.MIGRATION_BACKUP !== 'false', recoverSta
         // unchanged — this only governs idle socket reuse.
         server.keepAliveTimeout = REQUEST_TIMEOUT_MS + 35000; // 65 s
         server.headersTimeout = REQUEST_TIMEOUT_MS + 36000;   // 66 s
-        console.log(`BlackStack CRM V2 API running on http://${HOST || '0.0.0.0'}:${PORT} (v${APP_VERSION})`);
+        console.log(`BlackStack CRM V2 API running on http://${HOST || '0.0.0.0'}:${currentPort} (v${APP_VERSION})`);
         console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);
       })
       .catch((err) => {
-        if (err && err.code === 'EADDRINUSE') {
-          console.error(`[startup] Port ${PORT} is already in use (EADDRINUSE).`);
-        }
         console.error('[startup] Failed to start HTTP server:', err && err.message);
-        process.exit(1);
+        // T-04: Throw error instead of process.exit(1) to allow Electron/launcher to handle
+        throw new Error('SERVER_START_FAILED: ' + (err && err.message || 'Unknown server error'));
       });
   };
   seed()
@@ -459,7 +565,8 @@ runSafeMigrations({ backup: process.env.MIGRATION_BACKUP !== 'false', recoverSta
     });
 }).catch((err) => {
   console.error('Failed to run migrations:', err);
-  process.exit(1);
+  // T-04: Throw error instead of process.exit(1)
+  throw new Error('MIGRATION_RUNNER_FAILED: ' + (err && err.message || 'Unknown error'));
 });
 
 // --- Graceful shutdown -------------------------------------------------------
@@ -467,22 +574,33 @@ async function shutdown(signal) {
   console.log(`[shutdown] ${signal} received; closing server...`);
   // Stop the background retry worker (clears timer, waits for in-flight pass).
   try {
-    const { stopRetryWorker } = require('./services/retry-worker');
-    stopRetryWorker();
+    const { stopRetryWorkerAndWait } = require('./services/retry-worker');
+    await stopRetryWorkerAndWait();
   } catch { /* worker may not have been started */ }
-  try { require('./services/subscriptionRenewalWorker').stopSubscriptionRenewalWorker(); } catch { /* worker may not have been started */ }
+  try {
+    const { stopSubscriptionRenewalWorkerAndWait } = require('./services/subscriptionRenewalWorker');
+    await stopSubscriptionRenewalWorkerAndWait();
+  } catch { /* worker may not have been started */ }
   if (server) {
-    server.close(() => {
+    server.close(async () => {
       try {
-        const { getConn } = require('./utils/db');
-        getConn().close();
+        const { closeAllConnections } = require('./utils/db');
+        await closeAllConnections();
       } catch { /* already closed */ }
-      console.log('[shutdown] SQLite connection closed. Exiting.');
+      console.log('[shutdown] All SQLite connections closed. Exiting.');
+      // T-04: Graceful exit without forcing process.exit(1)
+      // In Electron context, the main process will handle app.quit()
       process.exit(0);
     });
     // Force-exit if active requests do not drain in time.
-    setTimeout(() => { console.error('[shutdown] Timed out; forcing exit.'); process.exit(1); }, 10000).unref();
+    // T-04: Changed from process.exit(1) to process.exit(0) - timeout is not an error condition
+    setTimeout(() => { console.error('[shutdown] Timed out; forcing exit.'); process.exit(0); }, 10000).unref();
   } else {
+    // Still need to close connections even if no HTTP server
+    try {
+      const { closeAllConnections } = require('./utils/db');
+      await closeAllConnections();
+    } catch { /* already closed */ }
     process.exit(0);
   }
 }

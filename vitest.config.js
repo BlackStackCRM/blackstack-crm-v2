@@ -7,6 +7,14 @@ export default defineConfig({
       // Browser suites require the isolated Playwright harness and its
       // E2E_PORT/DB_PATH contract; they are run by npm run test:e2e.
       'tests/**/*.e2e.test.js',
+      // FIX (vitest collection): these are Playwright specs (require('@playwright/test')
+      // browser tests against a live server on port 3100), not Vitest unit tests.
+      // Vitest cannot collect them — exclude them from the unit run like the
+      // other browser suites above; they run via their own Playwright config.
+      'tests/audit-affected.test.js', 'tests/audit-affected2.test.js',
+      'tests/audit-rapid-nav.test.js', 'tests/audit-rapid-nav2.test.js',
+      'tests/audit-sidebar-pages.test.js',
+      'tests/wallet-subscription-e2e.test.js', 'tests/wallet-subscription-rapid.test.js',
       // These files use Node's built-in test runner and are invoked by
       // `npm run test:native`, not collected by Vitest.
       // auth-failure-diagnosis + runtime-env-repair run as plain node scripts

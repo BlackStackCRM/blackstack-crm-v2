@@ -6,10 +6,16 @@ const { decodeUnsafe } = require('../auth/cloudSession');
 const { getSupabaseUrl, getAnonKey, supabaseCreateClient } = require('../config/supabase');
 
 function requirePermission(permissionCode) {
+  // Accept a static code OR a (req) => code resolver so one handler can guard
+  // different capability codes per request shape (e.g. POST /accounts/create
+  // guards sub_agency vs customer_tenant targets with different codes).
+  const resolve = typeof permissionCode === 'function' ? permissionCode : () => permissionCode;
   return async (req, res, next) => {
+    try {
     if (!req.user) {
       throw new AuthorizationError('Authentication required');
     }
+    permissionCode = resolve(req) || permissionCode;
 
     // Hierarchy permissions are role boundaries, not ordinary grants. Do not
     // let '*' or stale role_permissions rows restore forbidden controls.
@@ -40,6 +46,12 @@ function requirePermission(permissionCode) {
 
     Authorizer.assertPermission(req.user, permissionCode);
     next();
+    } catch (err) {
+      // Express 4 does not route rejected promises from async middleware to
+      // the error handler — forward explicitly so the client receives the
+      // proper 403 Access Denied response instead of a hung request.
+      next(err);
+    }
   };
 }
 

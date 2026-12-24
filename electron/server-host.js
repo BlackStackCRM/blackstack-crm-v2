@@ -4,50 +4,48 @@
  *
  * Phase 1 desktop hardening (spec §20 / audit G2+G3):
  *  - Sets BLACKSTACK_DESKTOP=1 so server/app.js binds to 127.0.0.1 ONLY.
- *  - Checks port availability BEFORE loading the server module; if the
- *    requested port is occupied, walks a documented fallback range and
- *    records the chosen port (process.env.PORT + log).
+ *  - Server/app.js handles port binding with atomic retry on EADDRINUSE.
+ *  - Records the chosen port (process.env.PORT + log).
  *  - stop() relies on app.js's graceful SIGTERM shutdown (closes the
  *    http.Server, then SQLite), which now exists and is process-safe.
  */
 const path = require('path');
-const net = require('net');
 
 const DESKTOP_PORT_FALLBACKS = [34567, 34568, 34569, 34570, 34571, 34572];
-
-function isPortFree(port) {
-  return new Promise((resolve) => {
-    const srv = net.createServer();
-    srv.once('error', () => resolve(false));
-    srv.once('listening', () => srv.close(() => resolve(true)));
-    srv.listen(port, '127.0.0.1');
-  });
-}
-
-async function pickPort(requested, log) {
-  if (await isPortFree(requested)) return { port: requested, fellBack: false };
-  log(`Port ${requested} is occupied — trying documented fallbacks.`);
-  for (const p of DESKTOP_PORT_FALLBACKS) {
-    if (p === requested) continue;
-    if (await isPortFree(p)) {
-      log(`Fallback selected: port ${p}`);
-      return { port: p, fellBack: true };
-    }
-  }
-  throw new Error('No free port available in range ' + DESKTOP_PORT_FALLBACKS.join(', '));
-}
 
 async function startServer({ log = console.log } = {}) {
   process.env.DEMO_MODE = process.env.DEMO_MODE || 'false';
   process.env.BLACKSTACK_DESKTOP = '1'; // server/app.js binds 127.0.0.1 only
 
   const requested = parseInt(process.env.PORT || '34567', 10);
-  const { port } = await pickPort(requested, log);
-  process.env.PORT = String(port);
+  process.env.PORT = String(requested);
 
   // Loading server/app.js runs safe migrations and starts listening (async).
+  // Port binding with EADDRINUSE retry is handled inside server/app.js.
   const appModule = require(path.join(__dirname, '../server/app'));
-  log('CRM server module loaded (desktop binding 127.0.0.1, port ' + port + ')');
+  log('CRM server module loaded (desktop binding 127.0.0.1, port ' + requested + ')');
+
+  // Wait for server to actually start listening
+  await new Promise((resolve, reject) => {
+    const checkServer = () => {
+      const { getHttpServer } = require(path.join(__dirname, '../server/app'));
+      const httpServer = getHttpServer();
+      if (httpServer && httpServer.listening) {
+        // Update the actual port in case it fell back
+        const actualPort = httpServer.address().port;
+        if (actualPort !== requested) {
+          process.env.PORT = String(actualPort);
+          log(`Server bound to fallback port ${actualPort}`);
+        }
+        resolve();
+      } else {
+        setTimeout(checkServer, 50);
+      }
+    };
+    checkServer();
+    // Timeout after 30 seconds
+    setTimeout(() => reject(new Error('Server failed to start listening')), 30000);
+  });
 
   // Phase D: expose the server handle globally so the auto-updater can close
   // the Express HTTP server and SQLite BEFORE quitAndInstall(). stop() MUST use
@@ -55,7 +53,7 @@ async function startServer({ log = console.log } = {}) {
   // the entire Electron main process before quitAndInstall() can complete.
   const serverHandle = {
     app: appModule,
-    port,
+    port: parseInt(process.env.PORT, 10),
     stop: async () => {
       // Graceful shutdown handled by app.js SIGTERM handler (closes http.Server
       // then SQLite). Runs only at app exit.
