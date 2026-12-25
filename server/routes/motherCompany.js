@@ -186,9 +186,15 @@ router.get('/account-types',
 
       // Customer/Tenants: distinct companies with a customer_tenant_agencies mapping.
       // Mother Company (companies.id = 'default') is the root company and must
-      // never appear as a customer/tenant. Count distinct companies (a company
-      // maps to exactly one agency, but counting rows would overcount if the
-      // table ever contained duplicates).
+      // never appear as a customer/tenant. Exclude companies that are agencies
+      // (stale/misclassified CTA rows must not inflate the badge or count).
+      const { data: agencyRowsForCt } = await mcClient
+        .from('agencies')
+        .select('id, company_id')
+        .eq('provider_company_id', providerCompanyId)
+        .limit(100000);
+      const ctExcluded = new Set((agencyRowsForCt || []).map((a) => a.id).concat((agencyRowsForCt || []).map((a) => a.company_id)).filter(Boolean));
+
       const ctRowsRes = await mcClient
         .from('customer_tenant_agencies')
         .select('company_id')
@@ -196,7 +202,7 @@ router.get('/account-types',
         .neq('company_id', 'default')
         .limit(100000);
       if (ctRowsRes.error) throw new AppError(ctRowsRes.error.message || 'CT count query failed', 'CT_COUNT_FAILED', 502);
-      const customerTenantCount = new Set((ctRowsRes.data || []).map((r) => r.company_id)).size;
+      const customerTenantCount = new Set(((ctRowsRes.data || []).map((r) => r.company_id))).filter((id) => !ctExcluded.has(id)).size;
 
       res.json(successResponse({
         distributionAgencies: daCount,
@@ -253,18 +259,31 @@ router.get('/accounts',
         const lim = Math.min(Number(req.query.limit) || 50, 200);
         const off = Math.max(Number(req.query.offset) || 0, 0);
 
-        // Count and list from `companies` with the embedded CTA filter, so the
-        // total is the number of DISTINCT tenant companies (not CTA rows) and
-        // search/status apply to the company name/status.
-        const buildQ = () => mcClient
-          .from('companies')
-          .select(`
-            id, name, status, created_at, updated_at,
-            customer_tenant_agencies!customer_tenant_agencies_company_id_fkey(agency_id, provider_company_id, assigned_at)
-          `)
-          .eq('customer_tenant_agencies.provider_company_id', req.user.companyId)
-          .neq('id', 'default')
-          .order('created_at', { ascending: false });
+        // Strict classification: a company is a Customer/Tenant only if it has a
+        // customer_tenant_agencies mapping AND is NOT an agency. Agencies (and
+        // their own company records) must never appear in this listing even if
+        // a stale/misclassified CTA row exists for them.
+        const { data: agencyRows } = await mcClient
+          .from('agencies')
+          .select('id, company_id')
+          .eq('provider_company_id', req.user.companyId)
+          .limit(100000);
+        const agencyCompanyIds = (agencyRows || []).map((a) => a.company_id).filter(Boolean);
+        const agencyIds = (agencyRows || []).map((a) => a.id).filter(Boolean);
+        const excludedIds = Array.from(new Set([...agencyCompanyIds, ...agencyIds]));
+
+        const buildQ = () => {
+          let q = mcClient
+            .from('companies')
+            .select(`
+              id, name, status, created_at, updated_at,
+              customer_tenant_agencies!customer_tenant_agencies_company_id_fkey(agency_id, provider_company_id, assigned_at)
+            `)
+            .eq('customer_tenant_agencies.provider_company_id', req.user.companyId)
+            .neq('id', 'default');
+          if (excludedIds.length) q = q.not('id', 'in', `(${excludedIds.join(',')})`);
+          return q.order('created_at', { ascending: false });
+        };
 
         let q = buildQ().range(off, off + lim - 1);
         let countQ = mcClient
@@ -272,6 +291,7 @@ router.get('/accounts',
           .select('id, customer_tenant_agencies!customer_tenant_agencies_company_id_fkey(provider_company_id)', { count: 'exact', head: true })
           .eq('customer_tenant_agencies.provider_company_id', req.user.companyId)
           .neq('id', 'default');
+        if (excludedIds.length) countQ = countQ.not('id', 'in', `(${excludedIds.join(',')})`);
 
         if (req.query.search) {
           const ilike = `%${req.query.search}%`;
