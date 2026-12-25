@@ -713,12 +713,18 @@ class AgencyService {
       // NOTE: agencies.parent_agency_id does not exist in production. Count
       // root Distribution Agencies as those with no row in
       // agency_parent_relationships (migration 007); children are the rest.
-      const { data: agencyRows, error: agencyErr } = await supabaseClient
-        .from('agencies')
-        .select('id, status')
-        .eq('provider_company_id', cloudProviderCompanyId)
-        .limit(100000);
-      if (agencyErr) throw new AppError(agencyErr.message || 'Supabase stats query failed', 'SUPABASE_STATS_QUERY_FAILED', 502);
+      let agencyRows;
+      try {
+        const res = await supabaseClient
+          .from('agencies')
+          .select('id, status')
+          .eq('provider_company_id', cloudProviderCompanyId)
+          .limit(100000);
+        agencyRows = res.data;
+        if (res.error) throw new AppError(res.error.message || 'Supabase stats query failed', 'SUPABASE_STATS_QUERY_FAILED', 502);
+      } catch (e) {
+        throw new AppError(e instanceof AppError ? e.message : (e.message || 'Supabase stats query failed'), e instanceof AppError ? e.code : 'SUPABASE_STATS_QUERY_FAILED', e instanceof AppError ? e.status : 502);
+      }
 
       let childIds;
       try {
@@ -736,12 +742,18 @@ class AgencyService {
         total += 1;
       }
 
-      const { count, error: adminErr } = await supabaseClient
-        .from('agency_administrators')
-        .select('id, agencies!inner(provider_company_id)', { count: 'exact', head: true })
-        .eq('status', 'ACTIVE')
-        .eq('agencies.provider_company_id', cloudProviderCompanyId);
-      if (adminErr) throw new AppError(adminErr.message || 'Supabase admin stats query failed', 'SUPABASE_ADMIN_STATS_QUERY_FAILED', 502);
+      let adminCount;
+      try {
+        const res = await supabaseClient
+          .from('agency_administrators')
+          .select('id, agencies!inner(provider_company_id)', { count: 'exact', head: true })
+          .eq('status', 'ACTIVE')
+          .eq('agencies.provider_company_id', cloudProviderCompanyId);
+        adminCount = res.count;
+        if (res.error) throw new AppError(res.error.message || 'Supabase admin stats query failed', 'SUPABASE_ADMIN_STATS_QUERY_FAILED', 502);
+      } catch (e) {
+        throw new AppError(e instanceof AppError ? e.message : (e.message || 'Supabase admin stats query failed'), e instanceof AppError ? e.code : 'SUPABASE_ADMIN_STATS_QUERY_FAILED', e instanceof AppError ? e.status : 502);
+      }
 
     return {
       totalAgencies: total,
@@ -749,7 +761,7 @@ class AgencyService {
       pendingAgencies: counts.PENDING,
       suspendedAgencies: counts.SUSPENDED,
       terminatedAgencies: counts.TERMINATED,
-      activeAdministrators: count || 0,
+      activeAdministrators: adminCount || 0,
     };
   }
 
