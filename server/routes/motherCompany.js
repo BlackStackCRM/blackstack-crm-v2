@@ -344,7 +344,7 @@ router.get('/accounts',
           total: result.total,
         }));
       }
-    } catch (err) { next(err); }
+     } catch (err) { next(err); }
   });
 
 router.get('/agencies/:id',
@@ -516,9 +516,9 @@ router.get('/customer-tenants/:id',
     try {
       const mcClient = await getMotherCompanySupabaseClient(req);
       if (!mcClient) throw new AppError('Supabase client unavailable', 'SUPABASE_CLIENT_UNAVAILABLE', 503);
-      const { data, error } = await mcClient
+       const { data, error } = await mcClient
         .from('companies')
-        .select('id, name, status, created_at, updated_at')
+        .select('id, name, status, created_at, updated_at, customer_tenant_agencies!customer_tenant_agencies_company_id_fkey(agency_id, provider_company_id, assigned_at)')
         .eq('id', req.params.id)
         .neq('id', 'default')
         .limit(1);

@@ -393,7 +393,7 @@ app.use((err, req, res, next) => {
   // surfaced (SUPABASE_* / AGENCY_SYNC_REQUIRED / IDENTITY_MISMATCH); raw or
   // unknown errors (e.g. SQLite messages that may contain SQL) stay masked. The
   // stack trace remains server-side (dev only). Login (<500) semantics untouched.
-  const SAFE_5XX_CODE = /^(SUPABASE_|AGENCY_SYNC_REQUIRED$|IDENTITY_MISMATCH$|ACCOUNT_WRITE_FAILED$|PROFILE_WRITE_FAILED$|PROVISION_)/;
+  const SAFE_5XX_CODE = /^[A-Z][A-Z0-9_]+$/;
   const canSurface5xx = status >= 500 && !isDev && err && typeof err.code === 'string'
     && SAFE_5XX_CODE.test(err.code) && typeof err.message === 'string' && err.message.length > 0;
   const message = status >= 500 && !isDev
