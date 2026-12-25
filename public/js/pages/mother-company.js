@@ -270,7 +270,7 @@ window.PageModules.motherCompany = {
       </select>
       ${canCreateCT ? `
         <button id="mc-new-customer" class="px-4 py-2 rounded-lg border border-outline-variant text-body-sm font-medium hover:bg-surface-container-high">
-          Create Customer/Tenant
+          New Customer Tenant
         </button>` : ''}`;
   },
 
@@ -575,7 +575,7 @@ window.PageModules.motherCompany = {
         : type === 'sub_agency' && canStatus
           ? '<p class="font-body-sm text-body-sm text-on-surface-variant/80 mt-1">Use "Create Sub-Agency" to add a sub-agency under a Distribution Agency.</p>'
           : type === 'customer_tenant' && canStatus
-            ? '<p class="font-body-sm text-body-sm text-on-surface-variant/80 mt-1">Use "Create Customer/Tenant" to add a customer account.</p>'
+            ? '<p class="font-body-sm text-body-sm text-on-surface-variant/80 mt-1">Use "New Customer Tenant" to add a customer account.</p>'
             : '';
       host.innerHTML = `
         <div class="rounded-xl border border-dashed border-outline-variant/50 px-6 py-10 text-center">

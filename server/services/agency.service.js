@@ -573,6 +573,9 @@ class AgencyService {
       throw new AppError('Supabase not configured', 'SUPABASE_NOT_CONFIGURED', 503);
     }
     const supabaseClient = client || await this._userScopedClient();
+    if (!supabaseClient) {
+      throw new AppError('Supabase client unavailable: no authenticated session.', 'SUPABASE_CLIENT_UNAVAILABLE', 503);
+    }
     // agency_administrators has: id, agency_id, company_id, user_id, role_code, assigned_by, assigned_at, revoked_at, revoked_by, status
     // No FK to profiles - query separately
     const { data, error } = await supabaseClient
@@ -633,6 +636,9 @@ class AgencyService {
       throw new AppError('Supabase not configured', 'SUPABASE_NOT_CONFIGURED', 503);
     }
     const supabaseClient = client || await this._userScopedClient();
+    if (!supabaseClient) {
+      throw new AppError('Supabase client unavailable: no authenticated session.', 'SUPABASE_CLIENT_UNAVAILABLE', 503);
+    }
     const { data, error } = await supabaseClient
       .from('agency_status_history')
       .select('id, agency_id, from_status, to_status, reason, changed_by, changed_at')
@@ -700,6 +706,9 @@ class AgencyService {
       // not as a UUID. Use it directly without localIdToCloudUuid mapping.
       const cloudProviderCompanyId = providerCompanyId;
       const supabaseClient = client || await this._userScopedClient();
+      if (!supabaseClient) {
+        throw new AppError('Supabase client unavailable: no authenticated session.', 'SUPABASE_CLIENT_UNAVAILABLE', 503);
+      }
 
       // NOTE: agencies.parent_agency_id does not exist in production. Count
       // root Distribution Agencies as those with no row in
