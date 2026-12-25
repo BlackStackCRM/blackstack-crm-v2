@@ -269,7 +269,7 @@ router.get('/accounts',
         let q = buildQ().range(off, off + lim - 1);
         let countQ = mcClient
           .from('companies')
-          .select('id', { count: 'exact', head: true })
+          .select('id, customer_tenant_agencies!customer_tenant_agencies_company_id_fkey(provider_company_id)', { count: 'exact', head: true })
           .eq('customer_tenant_agencies.provider_company_id', req.user.companyId)
           .neq('id', 'default');
 
