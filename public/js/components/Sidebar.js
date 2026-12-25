@@ -12,8 +12,8 @@ class Sidebar {
       // manage their own Sub-Agencies and Customer/Tenants here. Visibility is
       // permission-driven (any agency_control.* code), so the entries appear
       // automatically for every authorized DA/SA without per-agency grants.
-      { path: 'hierarchy', label: 'My Hierarchy', icon: 'account_tree', requiresAnyPermission: 'agency_control.' },
-      { path: 'agency-control', label: 'Agency Control', icon: 'shield', requiresAnyPermission: 'agency_control.' },
+{ path: 'hierarchy', label: 'My Hierarchy', icon: 'account_tree', requiresAnyPermission: 'agency_control.' },
+       { path: 'agency-control', label: 'Agency Control', icon: 'shield', permission: 'mother_company.view' },
       { path: 'dashboard', label: 'Dashboard', icon: 'dashboard', permission: 'dashboard.view' },
       { path: 'leads', label: 'Leads', icon: 'person_add', permission: 'leads.view' },
       { path: 'contacts', label: 'Contacts', icon: 'contacts', permission: 'contacts.view' },
