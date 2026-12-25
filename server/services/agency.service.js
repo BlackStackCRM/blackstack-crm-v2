@@ -715,13 +715,25 @@ class AgencyService {
       // agency_parent_relationships (migration 007); children are the rest.
       let agencyRows;
       try {
-        const res = await supabaseClient
-          .from('agencies')
-          .select('id, status')
-          .eq('provider_company_id', cloudProviderCompanyId)
-          .limit(100000);
-        agencyRows = res.data;
-        if (res.error) throw new AppError(res.error.message || 'Supabase stats query failed', 'SUPABASE_STATS_QUERY_FAILED', 502);
+        const fetchAgencies = async (includeArchived) => {
+          let q = supabaseClient
+            .from('agencies')
+            .select('id, status')
+            .eq('provider_company_id', cloudProviderCompanyId);
+          if (!includeArchived) q = q.is('archived_at', null);
+          const { data, error } = await q.limit(100000);
+          if (error) throw error;
+          return data;
+        };
+        try {
+          agencyRows = await fetchAgencies(false);
+        } catch (e) {
+          if (isMissingArchivedAtColumn(e)) {
+            agencyRows = await fetchAgencies(true);
+          } else {
+            throw e;
+          }
+        }
       } catch (e) {
         throw new AppError(e instanceof AppError ? e.message : (e.message || 'Supabase stats query failed'), e instanceof AppError ? e.code : 'SUPABASE_STATS_QUERY_FAILED', e instanceof AppError ? e.status : 502);
       }

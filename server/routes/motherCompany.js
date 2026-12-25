@@ -202,7 +202,7 @@ router.get('/account-types',
         .neq('company_id', 'default')
         .limit(100000);
       if (ctRowsRes.error) throw new AppError(ctRowsRes.error.message || 'CT count query failed', 'CT_COUNT_FAILED', 502);
-      const customerTenantCount = new Set(((ctRowsRes.data || []).map((r) => r.company_id))).filter((id) => !ctExcluded.has(id)).size;
+      const customerTenantCount = new Set((ctRowsRes.data || []).map((r) => r.company_id).filter((id) => !ctExcluded.has(id))).size;
 
       res.json(successResponse({
         distributionAgencies: daCount,
