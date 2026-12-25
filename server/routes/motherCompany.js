@@ -269,8 +269,8 @@ router.get('/accounts',
           .eq('provider_company_id', req.user.companyId)
           .limit(100000);
         const agencyCompanyIds = (agencyRows || []).map((a) => a.company_id).filter(Boolean);
-        const agencyIds = (agencyRows || []).map((a) => a.id).filter(Boolean);
-        const excludedIds = Array.from(new Set([...agencyCompanyIds, ...agencyIds]));
+        const agencyRecordIds = (agencyRows || []).map((a) => a.id).filter(Boolean);
+        const excludedIds = Array.from(new Set([...agencyCompanyIds, ...agencyRecordIds]));
 
         const buildQ = () => {
           let q = mcClient
