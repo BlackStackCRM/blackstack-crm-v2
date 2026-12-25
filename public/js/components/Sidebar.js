@@ -13,7 +13,7 @@ class Sidebar {
       // permission-driven (any agency_control.* code), so the entries appear
       // automatically for every authorized DA/SA without per-agency grants.
 { path: 'hierarchy', label: 'My Hierarchy', icon: 'account_tree', requiresAnyPermission: 'agency_control.' },
-       { path: 'agency-control', label: 'Agency Control', icon: 'shield', permission: 'mother_company.view' },
+       { path: 'agency-control', label: 'Agency Control', icon: 'shield', anyPermissions: ['mother_company.view', 'agency_control.customers.manage'] },
       { path: 'dashboard', label: 'Dashboard', icon: 'dashboard', permission: 'dashboard.view' },
       { path: 'leads', label: 'Leads', icon: 'person_add', permission: 'leads.view' },
       { path: 'contacts', label: 'Contacts', icon: 'contacts', permission: 'contacts.view' },
