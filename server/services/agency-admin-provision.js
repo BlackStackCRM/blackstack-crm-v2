@@ -15,7 +15,12 @@
 const { AppError } = require('../utils/errors');
 
 function isProvisioningConfigured() {
-  return Boolean(String(process.env.SUPABASE_PROVISION_URL || '').trim());
+  const configured = Boolean(String(process.env.SUPABASE_PROVISION_URL || '').trim());
+  if (!global.__provisionConfigLogged) {
+    global.__provisionConfigLogged = true;
+    try { console.log('[provision] isProvisioningConfigured=' + configured + ' SUPABASE_PROVISION_URL present=' + configured); } catch { /* noop */ }
+  }
+  return configured;
 }
 
 function endpoint() {

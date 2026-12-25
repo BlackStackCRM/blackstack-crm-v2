@@ -12,12 +12,14 @@ const path = require('path');
 function syncSupabaseCredentialsIntoEnv(text, packagedSource) {
   let packagedUrl = '';
   let packagedKey = '';
+  let packagedProvision = '';
   if (packagedSource) {
     for (const line of fs.readFileSync(packagedSource, 'utf8').split(/\r?\n/)) {
       const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
       if (!m) continue;
       if (m[1] === 'SUPABASE_URL') packagedUrl = m[2].trim().replace(/^"|"$/g, '').replace(/^'|'$/g, '');
       if (m[1] === 'SUPABASE_ANON_KEY') packagedKey = m[2].trim().replace(/^"|"$/g, '').replace(/^'|'$/g, '');
+      if (m[1] === 'SUPABASE_PROVISION_URL') packagedProvision = m[2].trim().replace(/^"|"$/g, '').replace(/^'|'$/g, '');
     }
   }
 
@@ -28,7 +30,9 @@ function syncSupabaseCredentialsIntoEnv(text, packagedSource) {
 
   const runtimeUrl = readVar('SUPABASE_URL');
   const runtimeKey = readVar('SUPABASE_ANON_KEY');
-  const needsSync = !runtimeUrl || !runtimeKey || runtimeUrl !== packagedUrl || runtimeKey !== packagedKey;
+  const runtimeProvision = readVar('SUPABASE_PROVISION_URL');
+  const needsSync = !runtimeUrl || !runtimeKey || runtimeUrl !== packagedUrl || runtimeKey !== packagedKey
+    || (!runtimeProvision && !!packagedProvision) || (packagedProvision && runtimeProvision !== packagedProvision);
 
   if (!needsSync || !packagedSource) {
     return { patched: text, changed: false };
@@ -36,7 +40,6 @@ function syncSupabaseCredentialsIntoEnv(text, packagedSource) {
 
   let patched = text;
   let changed = false;
-  // Never replace a valid runtime value with an empty packaged value.
   if (packagedUrl && packagedUrl !== runtimeUrl) {
     if (new RegExp('^\\s*SUPABASE_URL\\s*=', 'm').test(patched)) {
       patched = patched.replace(new RegExp('^\\s*SUPABASE_URL\\s*=\\s*.*$', 'm'), `SUPABASE_URL=${packagedUrl}`);
@@ -50,6 +53,14 @@ function syncSupabaseCredentialsIntoEnv(text, packagedSource) {
       patched = patched.replace(new RegExp('^\\s*SUPABASE_ANON_KEY\\s*=\\s*.*$', 'm'), `SUPABASE_ANON_KEY=${packagedKey}`);
     } else {
       patched += `\nSUPABASE_ANON_KEY=${packagedKey}`;
+    }
+    changed = true;
+  }
+  if (packagedProvision && packagedProvision !== runtimeProvision) {
+    if (new RegExp('^\\s*SUPABASE_PROVISION_URL\\s*=', 'm').test(patched)) {
+      patched = patched.replace(new RegExp('^\\s*SUPABASE_PROVISION_URL\\s*=\\s*.*$', 'm'), `SUPABASE_PROVISION_URL=${packagedProvision}`);
+    } else {
+      patched += `\nSUPABASE_PROVISION_URL=${packagedProvision}`;
     }
     changed = true;
   }

@@ -91,10 +91,12 @@ function ensureLocalRuntimeConfig(userDataDir, log) {
         const packagedText = fs.readFileSync(packagedSource, 'utf8');
         const provision = ['PORT=3000', 'JWT_EXPIRY=7d', 'CORS_ORIGIN=*', 'DEMO_MODE=false'];
         // Preserve packaged Supabase values (URL + ANON key) and nothing secret:
-        const url = (packagedText.match(/^SUPABASE_URL=(.*)$/m) || [, ''])[1].trim();
-        const anon = (packagedText.match(/^SUPABASE_ANON_KEY=(.*)$/m) || [, ''])[1].trim();
-        if (url) provision.push('SUPABASE_URL=' + url);
-        if (anon) provision.push('SUPABASE_ANON_KEY=' + anon);
+const url = (packagedText.match(/^SUPABASE_URL=(.*)$/m) || [, ''])[1].trim();
+const anon = (packagedText.match(/^SUPABASE_ANON_KEY=(.*)$/m) || [, ''])[1].trim();
+const provisionUrl = (packagedText.match(/^SUPABASE_PROVISION_URL=(.*)$/m) || [, ''])[1].trim();
+if (url) provision.push('SUPABASE_URL=' + url);
+if (anon) provision.push('SUPABASE_ANON_KEY=' + anon);
+if (provisionUrl) provision.push('SUPABASE_PROVISION_URL=' + provisionUrl);
         // Mother Company local-mirror bootstrap (idempotent, credential-free).
         const bootEmail = (packagedText.match(/^BOOTSTRAP_ADMIN_EMAIL=(.*)$/m) || [, 'admin@blackstack.local'])[1].trim() || 'admin@blackstack.local';
         const bootUid = (packagedText.match(/^BOOTSTRAP_ADMIN_SUPABASE_ID=(.*)$/m) || [, '21e8db5d-ba09-4a63-a108-56199a51ba69'])[1].trim() || '21e8db5d-ba09-4a63-a108-56199a51ba69';
@@ -132,33 +134,35 @@ function ensureLocalRuntimeConfig(userDataDir, log) {
     // installer ships the real Supabase credentials as an extraResource
     // ('blackstack.env' next to the executable). Read them from there so the
     // generated runtime .env can actually reach Supabase on machine #2.
-    let supabaseUrl = process.env.SUPABASE_URL || '';
-    let supabaseKey = process.env.SUPABASE_ANON_KEY || '';
-    // Mother Company local-mirror bootstrap (Second-PC login fix). Defaults match
-    // the verified Laptop identity so even an older packaged env still provisions
-    // a working mirror; the packaged blackstack.env can override them.
-    let bootstrapEmail = process.env.BOOTSTRAP_ADMIN_EMAIL || 'admin@blackstack.local';
-    let bootstrapUid = process.env.BOOTSTRAP_ADMIN_SUPABASE_ID || '21e8db5d-ba09-4a63-a108-56199a51ba69';
-    if (!supabaseUrl || !supabaseKey) {
-      try {
-        const packagedEnv = path.join(path.dirname(process.execPath), '..', 'resources', 'blackstack.env');
-        const altPackagedEnv = path.join(path.dirname(process.execPath), 'resources', 'blackstack.env');
-        const source = [packagedEnv, altPackagedEnv].find((p) => fs.existsSync(p));
-        if (source) {
-          for (const line of fs.readFileSync(source, 'utf8').split(/\r?\n/)) {
-            const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
-            if (!m) continue;
-            if (m[1] === 'SUPABASE_URL' && !supabaseUrl) supabaseUrl = m[2].trim();
-            if (m[1] === 'SUPABASE_ANON_KEY' && !supabaseKey) supabaseKey = m[2].trim();
-            if (m[1] === 'BOOTSTRAP_ADMIN_EMAIL' && m[2].trim()) bootstrapEmail = m[2].trim();
-            if (m[1] === 'BOOTSTRAP_ADMIN_SUPABASE_ID' && m[2].trim()) bootstrapUid = m[2].trim();
-          }
-          log('Read Supabase credentials from packaged env: ' + source);
-        }
-      } catch (e) {
-        log('Packaged env read failed: ' + e.message);
+let supabaseUrl = process.env.SUPABASE_URL || '';
+let supabaseKey = process.env.SUPABASE_ANON_KEY || '';
+let supabaseProvisionUrl = process.env.SUPABASE_PROVISION_URL || '';
+// Mother Company local-mirror bootstrap (Second-PC login fix). Defaults match
+// the verified Laptop identity so even an older packaged env still provisions
+// a working mirror; the packaged blackstack.env can override them.
+let bootstrapEmail = process.env.BOOTSTRAP_ADMIN_EMAIL || 'admin@blackstack.local';
+let bootstrapUid = process.env.BOOTSTRAP_ADMIN_SUPABASE_ID || '21e8db5d-ba09-4a63-a108-56199a51ba69';
+if (!supabaseUrl || !supabaseKey || !supabaseProvisionUrl) {
+  try {
+    const packagedEnv = path.join(path.dirname(process.execPath), '..', 'resources', 'blackstack.env');
+    const altPackagedEnv = path.join(path.dirname(process.execPath), 'resources', 'blackstack.env');
+    const source = [packagedEnv, altPackagedEnv].find((p) => fs.existsSync(p));
+    if (source) {
+      for (const line of fs.readFileSync(source, 'utf8').split(/\r?\n/)) {
+        const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+        if (!m) continue;
+        if (m[1] === 'SUPABASE_URL' && !supabaseUrl) supabaseUrl = m[2].trim();
+        if (m[1] === 'SUPABASE_ANON_KEY' && !supabaseKey) supabaseKey = m[2].trim();
+        if (m[1] === 'SUPABASE_PROVISION_URL' && !supabaseProvisionUrl) supabaseProvisionUrl = m[2].trim();
+        if (m[1] === 'BOOTSTRAP_ADMIN_EMAIL' && m[2].trim()) bootstrapEmail = m[2].trim();
+        if (m[1] === 'BOOTSTRAP_ADMIN_SUPABASE_ID' && m[2].trim()) bootstrapUid = m[2].trim();
       }
+      log('Read Supabase credentials from packaged env: ' + source);
     }
+  } catch (e) {
+    log('Packaged env read failed: ' + e.message);
+  }
+}
     const env = [
       'NODE_ENV=production',
       'PORT=3000',
@@ -179,6 +183,7 @@ function ensureLocalRuntimeConfig(userDataDir, log) {
       '# Supabase Cloud Sync (injected at build time; empty values are harmless)',
       `SUPABASE_URL=${supabaseUrl}`,
       `SUPABASE_ANON_KEY=${supabaseKey}`,
+      `SUPABASE_PROVISION_URL=${supabaseProvisionUrl}`,
       '',
       '# Mother Company local-mirror bootstrap (idempotent, credential-free)',
       `BOOTSTRAP_ADMIN_EMAIL=${bootstrapEmail}`,
