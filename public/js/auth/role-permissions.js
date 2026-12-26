@@ -15,7 +15,7 @@
   const ROLE_CAPABILITIES = {
     platform: ['viewUsers', 'viewSettings'],
     agency: ['viewUsers', 'viewSettings'],
-    sub_agency: [],
+    sub_agency: ['viewSettings'],
     customer_tenant: ['viewSettings'],
   };
 
