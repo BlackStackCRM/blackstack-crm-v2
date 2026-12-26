@@ -66,6 +66,35 @@ class AgencyControlService {
     this.db = db;
   }
 
+  /** Resolve a Supabase cloud UUID agency ID to its local SQLite equivalent.
+   *  Returns the resolved local id, or null when no resolution is possible.
+   *  This closes the cloud-UUID / local-ID boundary gap that lets a cloud
+   *  UUID (user.agencyId from JWT) reach assertAgencyInScope() where it is
+   *  compared against local scoped ids and rejected as NotFoundError. */
+  async resolveAgencyId(userId, agencyId) {
+    if (!agencyId) return null;
+    // Already a local id present in the agencies table — no resolution needed.
+    const localRow = this.db.get('SELECT id FROM agencies WHERE id = ?', [agencyId]);
+    if (localRow) return agencyId;
+    // Cloud UUID: reverse the deterministic localIdToCloudUuid mapping to find
+    // the local agency row that maps to this cloud id.
+    if (isUuid(agencyId)) {
+      try {
+        const allLocal = this.db.all('SELECT id FROM agencies');
+        const match = (allLocal || []).find((r) => localIdToCloudUuid(r.id) === agencyId);
+        if (match) return match.id;
+      } catch { /* fall through to caller-based fallback below */ }
+    }
+    // Last resort: if the caller administers a local agency, use that as the
+    // caller's own sub-agency identity when the supplied id is a cloud UUID
+    // that the caller cannot match locally.
+    if (isUuid(agencyId)) {
+      const caller = await this.callerAgency(userId);
+      if (caller && caller.id) return caller.id;
+    }
+    return null;
+  }
+
   async callerAgency(userId) {
     // FIX (audit 2026-11-02): resolve the caller from LOCAL SQLite FIRST.
     // The Supabase-first order made every local-admin flow hang on a cloud
@@ -405,6 +434,8 @@ class AgencyControlService {
     if (!STATUS_VALUES.includes(status)) {
       throw new ValidationError('Invalid status.', { status: `Status must be one of ${STATUS_VALUES.join(', ')}.` });
     }
+    const resolved = await this.resolveAgencyId(userId, agencyId);
+    if (resolved) agencyId = resolved;
     const scoped = await this.scopedAgencyIds(userId);
     let agency = await this.db.get('SELECT * FROM agencies WHERE id = ?', [agencyId]);
     let isLocal = true;
@@ -542,6 +573,8 @@ class AgencyControlService {
   }
 
   async updateSubAgency(userId, agencyId, body) {
+    const resolved = await this.resolveAgencyId(userId, agencyId);
+    if (resolved) agencyId = resolved;
     const scoped = await this.scopedAgencyIds(userId);
     let agency = await this.db.get('SELECT * FROM agencies WHERE id = ?', [agencyId]);
     let isLocal = true;
@@ -1095,6 +1128,11 @@ class AgencyControlService {
   }
 
   async assertAgencyInScope(userId, agencyId) {
+    // Resolve a Supabase cloud UUID to the local SQLite id so that cloud ids
+    // (e.g. user.agencyId from JWT) are accepted when they map to a local
+    // agency the caller administers.
+    const resolved = await this.resolveAgencyId(userId, agencyId);
+    if (resolved) agencyId = resolved;
     const scoped = await this.scopedAgencyIds(userId);
     if (!scoped.includes(agencyId)) {
       let exists = false;
@@ -1122,16 +1160,13 @@ class AgencyControlService {
     // Promise is always truthy) and `.company_id` was read off a Promise
     // (undefined) → NOT NULL constraint failed: provider_company_id.
     const caller = await this.callerAgency(userId);
-    const scoped = await this.scopedAgencyIds(userId);
-    // Sub-Agency accounts may receive a Supabase cloud UUID (user.agencyId from JWT)
-    // as the agency ID from the frontend, which does not match local SQLite IDs.
-    // Resolve to the caller's own local agency ID when possible.
-    if (!scoped.includes(agencyId) && caller && caller.id && scoped.includes(caller.id)) {
-      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(agencyId || ''));
-      if (isUuid) {
-        agencyId = caller.id;
-      }
-    }
+    // Resolve a Supabase cloud UUID (user.agencyId from JWT/frontend) to the
+    // local SQLite agency id before any scope check. This covers the case where
+    // callerAgency() cannot match (id-format mismatch between agencies.id and
+    // agency_administrators.agency_id) and the inline scoped.includes() check
+    // would otherwise miss the resolution.
+    const resolved = await this.resolveAgencyId(userId, agencyId);
+    if (resolved) agencyId = resolved;
     await this.assertAgencyInScope(userId, agencyId);
     const dup = this.db.get('SELECT id FROM companies WHERE LOWER(name) = LOWER(?) LIMIT 1', [clean]);
     if (dup) {
@@ -1185,6 +1220,8 @@ class AgencyControlService {
     if (!agencyId) {
       throw new ValidationError('Reassignment failed.', { agencyId: 'An agency must be selected.' });
     }
+    const resolved = await this.resolveAgencyId(userId, agencyId);
+    if (resolved) agencyId = resolved;
     await this.assertAgencyInScope(userId, agencyId);
     const current = this.db.get(
       'SELECT cta.company_id, cta.agency_id FROM customer_tenant_agencies cta WHERE cta.company_id = ?',
