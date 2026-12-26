@@ -43,7 +43,8 @@ window.PageModules.agencyControl = {
     const role = this.role();
     const allowed = customersOnly
       ? role === 'sub_agency' && this.can('agency_control.customers.manage')
-      : ['platform', 'agency'].includes(role) && this.can('agency_control.subagencies.view');
+      : ['platform', 'agency'].includes(role) && this.can('agency_control.subagencies.view')
+        || (role === 'sub_agency' && this.can('agency_control.customers.manage'));
     if (!allowed) {
       host.innerHTML = '<div class="max-w-lg mx-auto mt-12 text-center"><h1 class="font-display text-h2">Agency control access required</h1></div>';
       return () => {};
