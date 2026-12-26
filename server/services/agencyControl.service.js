@@ -175,8 +175,19 @@ class AgencyControlService {
       const row2 = data && data[0];
       if (!row2) return null;
       const agency = row2.agencies;
+      // Cloud returns a Supabase UUID as agency.id. Resolve it to the local
+      // SQLite id via agency_code cross-reference so scopedAgencyIds() and
+      // resolveAgencyId() compare like-for-like local IDs.
+      let localId = agency.id;
+      if (isUuid(agency.id) && agency.agency_code) {
+        const localByCode = this.db.get(
+          'SELECT id FROM agencies WHERE agency_code = ?',
+          [agency.agency_code],
+        );
+        if (localByCode) localId = localByCode.id;
+      }
       return {
-        id: agency.id,
+        id: localId,
         agency_code: agency.agency_code,
         name: agency.name,
         status: agency.status,
@@ -265,7 +276,7 @@ class AgencyControlService {
       // ADMIN fallback: allow acting on any agency in Supabase/local
       const localAgencies = this.db.all('SELECT id FROM agencies').map(a => a.id);
       try {
-        const sb = getSupabaseClient();
+        const sb = await getAuthedSupabaseClient();
         const { data } = await sb.from('agencies').select('id');
         const cloudAgencies = (data || []).map((a) => a.id);
         return Array.from(new Set([...localAgencies, ...cloudAgencies]));
@@ -275,7 +286,7 @@ class AgencyControlService {
     }
     let children = [];
     try {
-      const sb = getSupabaseClient();
+      const sb = await getAuthedSupabaseClient();
       const { data, error } = await sb
         .from('agency_parent_relationships')
         .select('child_agency_id')
@@ -301,7 +312,7 @@ class AgencyControlService {
     const { localIdToCloudUuid } = require('../services/supabase.service');
     const isUuid = (v) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(v || ''));
     try {
-      const sb = getSupabaseClient();
+      const sb = await getAuthedSupabaseClient();
       const cloudIds = local.filter((id) => !isUuid(id)).map((id) => localIdToCloudUuid(id)).filter(Boolean);
       const probeTargets = [...new Set([...local.filter(isUuid), ...cloudIds])];
       const mapped = (await Promise.all(probeTargets.map(async (id) => {
