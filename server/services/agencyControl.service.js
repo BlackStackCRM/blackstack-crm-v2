@@ -177,15 +177,20 @@ class AgencyControlService {
       const agency = row2.agencies;
       // Cloud returns a Supabase UUID as agency.id. Resolve it to the local
       // SQLite id via agency_code cross-reference so scopedAgencyIds() and
-      // resolveAgencyId() compare like-for-like local IDs.
-      let localId = agency.id;
-      if (isUuid(agency.id) && agency.agency_code) {
+      // resolveAgencyId() compare like-for-like local IDs. If no local agency
+      // matches, return null — never propagate a cloud UUID to callers, or
+      // the local SQLite INSERT will fail with a FK constraint error.
+      let localId = null;
+      if (!isUuid(agency.id)) {
+        localId = agency.id;
+      } else if (agency.agency_code) {
         const localByCode = this.db.get(
-          'SELECT id FROM agencies WHERE agency_code = ?',
+          'SELECT id, agency_code, name, status, company_id, provider_company_id FROM agencies WHERE agency_code = ?',
           [agency.agency_code],
         );
         if (localByCode) localId = localByCode.id;
       }
+      if (!localId) return null;
       return {
         id: localId,
         agency_code: agency.agency_code,
@@ -1228,6 +1233,13 @@ class AgencyControlService {
     // would otherwise miss the resolution.
     const resolved = await this.resolveAgencyId(userId, agencyId);
     if (resolved) agencyId = resolved;
+    // When the frontend sends a cloud UUID that cannot be resolved to a local
+    // ID (e.g. the local agency doesn't have a matching agency_code), fall back
+    // to the caller's own verified local agency. This prevents FK constraint
+    // failures when inserting into customer_tenant_agencies.
+    if (isUuid(agencyId) && caller && caller.id && !isUuid(caller.id)) {
+      agencyId = caller.id;
+    }
     await this.assertAgencyInScope(userId, agencyId);
     const dup = this.db.get('SELECT id FROM companies WHERE LOWER(name) = LOWER(?) LIMIT 1', [clean]);
     if (dup) {
@@ -1237,6 +1249,10 @@ class AgencyControlService {
     // agency's own tenant company (company_id) and never a hardcoded 'default'.
     const providerCompanyId = (caller && (caller.provider_company_id || caller.company_id))
       || 'default';
+    const agencyExists = this.db.get('SELECT id FROM agencies WHERE id = ?', [agencyId]);
+    if (!agencyExists) {
+      throw new NotFoundError('Agency', agencyId);
+    }
     const companyId = this.db.transaction(() => {
       const id = generateId('cmp');
       this.db.run('INSERT INTO companies (id, name, status) VALUES (?,?,?)', [id, clean, 'ACTIVE']);
