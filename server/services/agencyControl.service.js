@@ -1121,12 +1121,22 @@ class AgencyControlService {
     // the former call sites skipped `await`, so the scope guard never ran (a
     // Promise is always truthy) and `.company_id` was read off a Promise
     // (undefined) → NOT NULL constraint failed: provider_company_id.
+    const caller = await this.callerAgency(userId);
+    const scoped = await this.scopedAgencyIds(userId);
+    // Sub-Agency accounts may receive a Supabase cloud UUID (user.agencyId from JWT)
+    // as the agency ID from the frontend, which does not match local SQLite IDs.
+    // Resolve to the caller's own local agency ID when possible.
+    if (!scoped.includes(agencyId) && caller && caller.id && scoped.includes(caller.id)) {
+      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(agencyId || ''));
+      if (isUuid) {
+        agencyId = caller.id;
+      }
+    }
     await this.assertAgencyInScope(userId, agencyId);
     const dup = this.db.get('SELECT id FROM companies WHERE LOWER(name) = LOWER(?) LIMIT 1', [clean]);
     if (dup) {
       throw new ValidationError('Customer validation failed.', { name: `A company named "${clean}" already exists.` });
     }
-    const caller = await this.callerAgency(userId);
     // The CTA provider is the caller's PROVIDER company — never the
     // agency's own tenant company (company_id) and never a hardcoded 'default'.
     const providerCompanyId = (caller && (caller.provider_company_id || caller.company_id))
