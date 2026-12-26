@@ -3,7 +3,7 @@
   "productName": "BlackStack CRM",
   "artifactName": "BlackStack-CRM-Setup-${version}.exe",
   "directories": {
-    "output": "dist-1.2.46"
+    "output": "dist-1.2.47"
   },
   "files": [
     "electron/**",

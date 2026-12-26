@@ -83,7 +83,26 @@ class AgencyControlService {
         const allLocal = this.db.all('SELECT id FROM agencies');
         const match = (allLocal || []).find((r) => localIdToCloudUuid(r.id) === agencyId);
         if (match) return match.id;
-      } catch { /* fall through to caller-based fallback below */ }
+      } catch { /* fall through to agency_code cross-reference below */ }
+      // Random Supabase UUIDs are NOT deterministically mappable via
+      // localIdToCloudUuid(). Use agency_code as the cross-reference (same
+      // pattern as createSubAgency() parent resolution): query Supabase by
+      // cloud UUID to get agency_code, then look up the local agency by code.
+      try {
+        const sb = getSupabaseClient();
+        const { data, error } = await sb
+          .from('agencies')
+          .select('id, agency_code')
+          .eq('id', agencyId)
+          .limit(1);
+        if (!error && data && data[0] && data[0].agency_code) {
+          const localByCode = this.db.get(
+            'SELECT id FROM agencies WHERE agency_code = ?',
+            [data[0].agency_code],
+          );
+          if (localByCode) return localByCode.id;
+        }
+      } catch { /* cloud lookup unavailable — fall through to caller fallback */ }
     }
     // Last resort: if the caller administers a local agency, use that as the
     // caller's own sub-agency identity when the supplied id is a cloud UUID
@@ -112,6 +131,23 @@ class AgencyControlService {
         [userId],
       );
       if (row) return row;
+    } catch { /* fall through to agency_code cross-reference then cloud */ }
+    // Format-mismatch fallback: agency_administrators.agency_id and
+    // agencies.id may use different ID formats (local agy_* vs cloud UUID).
+    // Look up the administrator row first, then resolve the agency by
+    // agency_code — the reliable cross-reference between formats.
+    try {
+      const aaRow = this.db.get(
+        'SELECT agency_id, agency_code FROM agency_administrators WHERE user_id = ? AND status = ? LIMIT 1',
+        [userId, 'ACTIVE'],
+      );
+      if (aaRow && aaRow.agency_code) {
+        const agencyByCode = this.db.get(
+          'SELECT id, agency_code, name, status, company_id, provider_company_id FROM agencies WHERE agency_code = ?',
+          [aaRow.agency_code],
+        );
+        if (agencyByCode) return agencyByCode;
+      }
     } catch { /* fall through to cloud */ }
     try {
       const sb = getSupabaseClient();
