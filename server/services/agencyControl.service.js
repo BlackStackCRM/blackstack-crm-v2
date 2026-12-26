@@ -16,12 +16,26 @@
 
 const { ValidationError, NotFoundError, AuthorizationError, AppError } = require('../utils/errors');
 const { generateId } = require('../utils/generateId');
-const { getSupabaseClient } = require('../config/supabase');
+const { getSupabaseClient, getSupabaseUrl, getAnonKey, supabaseCreateClient } = require('../config/supabase');
 const { getUserAccessToken } = require('../auth/userTokenProvider');
 const { forwardAgencyToCloud, localIdToCloudUuid } = require('../services/supabase.service');
 
 function isUuid(str) {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(str));
+}
+
+/** Create a Supabase client carrying the caller's own JWT so RLS
+ *  (auth.uid()) permits agency table reads by cloud UUID. Falls back to the
+ *  unauthenticated client when no access token is available. */
+async function getAuthedSupabaseClient() {
+  const token = await getUserAccessToken();
+  if (token) {
+    return supabaseCreateClient(getSupabaseUrl(), getAnonKey(), {
+      global: { headers: { Authorization: `Bearer ${token}` } },
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+  }
+  return getSupabaseClient();
 }
 
 const STATUS_VALUES = ['ACTIVE', 'SUSPENDED', 'PENDING', 'TERMINATED'];
@@ -89,7 +103,7 @@ class AgencyControlService {
       // pattern as createSubAgency() parent resolution): query Supabase by
       // cloud UUID to get agency_code, then look up the local agency by code.
       try {
-        const sb = getSupabaseClient();
+        const sb = await getAuthedSupabaseClient();
         const { data, error } = await sb
           .from('agencies')
           .select('id, agency_code')
@@ -150,7 +164,7 @@ class AgencyControlService {
       }
     } catch { /* fall through to cloud */ }
     try {
-      const sb = getSupabaseClient();
+      const sb = await getAuthedSupabaseClient();
       const { data, error } = await sb
         .from('agency_administrators')
         .select('agency_id, agencies!inner(id, agency_code, name, status, company_id, provider_company_id)')
@@ -1173,7 +1187,7 @@ class AgencyControlService {
     if (!scoped.includes(agencyId)) {
       let exists = false;
       try {
-        const sb = getSupabaseClient();
+        const sb = await getAuthedSupabaseClient();
         const { data } = await sb.from('agencies').select('id').eq('id', agencyId).limit(1);
         exists = Boolean(data && data[0]);
       } catch {
