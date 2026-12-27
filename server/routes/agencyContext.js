@@ -36,7 +36,10 @@ router.get('/my-context', authMiddleware, async (req, res, next) => {
       return res.status(403).json(successResponse({ error: 'Agency role required' }, 403));
     }
     const agencyId = req.user.agencyId;
-    if (!agencyId) throw new NotFoundError('Agency', req.user.userId);
+     if (!agencyId) {
+       console.error('[AGENCY-NOT-FOUND-DIAG] route=agencyContext method=%s targetId=%s callerRole=%s callerCompanyId=%s', req.method, req.user && req.user.userId, req.user && req.user.role, req.user && req.user.companyId);
+       throw new NotFoundError('Agency', req.user.userId);
+     }
 
     const token = await getUserAccessToken();
     if (!token) throw new NotFoundError('Session', 'token');
@@ -53,7 +56,10 @@ router.get('/my-context', authMiddleware, async (req, res, next) => {
       .eq('id', agencyId).limit(1);
     if (aErr) return next(aErr);
     const agency = row0(agencyRows);
-    if (!agency) throw new NotFoundError('Agency', agencyId);
+     if (!agency) {
+       console.error('[AGENCY-NOT-FOUND-DIAG] route=agencyContext lookup=agencies.byId targetId=%s callerRole=%s callerCompanyId=%s', agencyId, req.user && req.user.role, req.user && req.user.companyId);
+       throw new NotFoundError('Agency', agencyId);
+     }
 
     // 2. Parent (for sub_agency) and children (for agency) via agency_parent_relationships
     let parentAgency = null;

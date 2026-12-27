@@ -129,12 +129,17 @@ class AgencyControlService {
   }
 
   async callerAgency(userId) {
-    // FIX (audit 2026-11-02): resolve the caller from LOCAL SQLite FIRST.
-    // The Supabase-first order made every local-admin flow hang on a cloud
-    // round-trip, and — decisive for the sub-agency work — when the process
-    // had live Supabase credentials the cloud lookup returned a REMOTE row
-    // while local writes went to SQLite, desynchronising create/list/status.
-    // Supabase remains the fallback for callers that exist only in the cloud.
+    // Resolve Supabase user_id (from JWT) to local users.id via
+    // users.supabase_user_id. The JWT carries the Supabase auth user UUID as
+    // `userId`, but local agency_administrators stores the local users.id
+    // (ULID). Bridge the gap so scope enforcement works for cloud-authenticated
+    // callers against the local mirror.
+    let resolvedUserId = userId;
+    try {
+      const localUser = this.db.get('SELECT id FROM users WHERE supabase_user_id = ? LIMIT 1', [userId]);
+      if (localUser) resolvedUserId = localUser.id;
+    } catch { /* users table may lack supabase_user_id column */ }
+
     try {
       const row = this.db.get(
         `SELECT a.id, a.agency_code, a.name, a.status, a.company_id, a.provider_company_id
@@ -142,7 +147,7 @@ class AgencyControlService {
          JOIN agencies a ON a.id = aa.agency_id
          WHERE aa.user_id = ? AND aa.status = 'ACTIVE'
          LIMIT 1`,
-        [userId],
+        [resolvedUserId],
       );
       if (row) return row;
     } catch { /* fall through to agency_code cross-reference then cloud */ }
@@ -275,19 +280,14 @@ class AgencyControlService {
        ORDER BY a.name ASC`);
     return { agencies: rows.map(toCamelAgency) };
   }
-      async scopedAgencyIds(userId) {
+      async scopedAgencyIds(userId, callerAgencyId = null) {
     const parent = await this.callerAgency(userId);
     if (!parent) {
-      // ADMIN fallback: allow acting on any agency in Supabase/local
-      const localAgencies = this.db.all('SELECT id FROM agencies').map(a => a.id);
-      try {
-        const sb = await getAuthedSupabaseClient();
-        const { data } = await sb.from('agencies').select('id');
-        const cloudAgencies = (data || []).map((a) => a.id);
-        return Array.from(new Set([...localAgencies, ...cloudAgencies]));
-      } catch {
-        return localAgencies;
-      }
+      // Cloud-authenticated caller with no local agency_administrators mirror.
+      // Use the trusted JWT agencyId (server-signed) as the caller's own
+      // agency scope. Never fall back to ALL agencies — that is an ADMIN bypass.
+      if (callerAgencyId) return [callerAgencyId];
+      return [];
     }
     let children = [];
     try {
@@ -515,9 +515,10 @@ class AgencyControlService {
         }
       } catch {}
     }
-    if (!agency || !scoped.includes(agencyId)) {
-      throw new NotFoundError('Agency', agencyId);
-    }
+     if (!agency || !scoped.includes(agencyId)) {
+       console.error('[AGENCY-NOT-FOUND-DIAG] fn=changeSubAgencyStatus lookup=agencies/scoped targetId=%s userId=%s', agencyId, userId);
+       throw new NotFoundError('Agency', agencyId);
+     }
     if (agency.status === status) {
       return toCamelAgency(isLocal ? agency : (this.db.get('SELECT * FROM agencies WHERE id = ?', [agencyId]) || agency));
     }
@@ -651,7 +652,10 @@ class AgencyControlService {
         if (!error && data && data[0]) { agency = data[0]; isLocal = false; }
       } catch {}
     }
-    if (!agency || !scoped.includes(agencyId)) throw new NotFoundError('Agency', agencyId);
+     if (!agency || !scoped.includes(agencyId)) {
+       console.error('[AGENCY-NOT-FOUND-DIAG] fn=changeSubAgencyStatus lookup=agencies/scoped targetId=%s userId=%s', agencyId, userId);
+       throw new NotFoundError('Agency', agencyId);
+     }
     
     const updates = {};
     if (body.name && String(body.name).trim()) updates.name = String(body.name).trim();
@@ -743,7 +747,10 @@ class AgencyControlService {
         }
       } catch {}
     }
-    if (!agency) throw new NotFoundError('Agency', agencyId);
+     if (!agency) {
+       console.error('[AGENCY-NOT-FOUND-DIAG] fn=addSubAgencyAdmin lookup=agencies.byId targetId=%s userId=%s', agencyId, userId);
+       throw new NotFoundError('Agency', agencyId);
+     }
     if (!isLocal) throw new AppError('Agency must be synchronized to local storage before assigning an administrator.', 'AGENCY_SYNC_REQUIRED', 409);
     const clean = {
       fullName: String(fullName || '').trim(),
@@ -1145,20 +1152,30 @@ class AgencyControlService {
   }
 
   async _cloudCustomers(scoped) {
-    const sb = await this._userScopedClient();
-    if (!sb) return null;
+    // Prefer a user-scoped client so RLS enforces the caller's own agency scope
+    // (auth.uid() = the caller). When no user access token is available (e.g. no
+    // stored Supabase refresh token), fall back to a server-side client so
+    // cloud-only provisioned Customer Tenants remain visible. The caller's scope
+    // is validated upstream by scopedAgencyIds() and enforced here via cloudScope.
+    let sb = await this._userScopedClient();
+    if (!sb) {
+      let svc;
+      try { svc = getSupabaseClient(); } catch { return null; }
+      if (!svc) return null;
+      sb = svc;
+    }
     // Cloud rows are keyed by Supabase UUIDs; map the local scope ids that
     // have a deterministic cloud counterpart and query only those.
     const cloudScope = [...new Set(scoped
       .map((id) => (isUuid(id) ? id : localIdToCloudUuid(id)))
       .filter((id) => id && (isUuid(id) || id)))];
-    if (!cloudScope.length) return null;
+    if (!cloudScope.length) return [];
     try {
       const { data, error } = await sb
         .from('customer_tenant_agencies')
-        .select('company_id, agency_id, companies!inner(id, name, status)')
+        .select('company_id, agency_id, companies!customer_tenant_agencies_company_id_fkey(id, name, status)')
         .in('agency_id', cloudScope);
-      if (error) return null;
+      if (error) throw new Error(error.message || JSON.stringify(error));
       const rows = (data || [])
         .filter((item) => item.companies && item.companies.id && item.companies.id !== 'default')
         .map((item) => ({
@@ -1168,38 +1185,62 @@ class AgencyControlService {
           agencyId: item.agency_id,
           agencyName: null,
         }));
-      const agencyIds = [...new Set(rows.map((row) => row.agencyId).filter(Boolean))];
+      // Dedup by company id — multiple relationship rows for the same company
+      // must not produce duplicate listing entries.
+      const deduped = [];
+      const seen = new Set();
+      for (const row of rows) {
+        if (seen.has(row.id)) continue;
+        seen.add(row.id);
+        deduped.push(row);
+      }
+      const agencyIds = [...new Set(deduped.map((row) => row.agencyId).filter(Boolean))];
       if (agencyIds.length) {
         const { data: agencies } = await sb.from('agencies').select('id, name').in('id', agencyIds);
         const agencyMap = new Map((agencies || []).map((a) => [a.id, a.name]));
-        for (const row of rows) row.agencyName = agencyMap.get(row.agencyId) || null;
+        for (const row of deduped) row.agencyName = agencyMap.get(row.agencyId) || null;
       }
-      return rows;
-    } catch {
-      return null;
+      return deduped;
+    } catch (err) {
+      throw new Error('Supabase customer tenant fetch failed: ' + (err && err.message ? err.message : String(err)), { cause: err });
     }
   }
 
-  async listCustomers(userId) {
-    const scoped = await this.scopedAgencyIds(userId);
+  async listCustomers(userId, callerAgencyId = null) {
+    const scoped = await this.scopedAgencyIds(userId, callerAgencyId);
     if (!scoped.length) return { customers: [] };
-    // Local mirror is the desktop operational authority and is always correct
-    // for records created through the Agency Control UI. When it has no rows
-    // (e.g. a cloud-only provisioning), fall back to a user-JWT-scoped Supabase
-    // read — never the anonymous client, which RLS would hide from the caller.
-    const local = this._readLocalCustomers(scoped);
-    if (local.length) return { customers: local };
+    // Supabase is the source of truth for Customer Tenants. Always query the
+    // cloud (user-JWT-scoped) so cloud-created records appear even when the
+    // local SQLite mirror is empty. Merge with the local mirror for any rows
+    // that haven't synced yet, de-duplicating by company id.
     const cloud = await this._cloudCustomers(scoped);
-    return { customers: cloud || [] };
+    const local = this._readLocalCustomers(scoped);
+    const byId = new Map();
+    for (const row of (cloud || [])) byId.set(row.id, row);
+    for (const row of (local || [])) {
+      if (!byId.has(row.id)) byId.set(row.id, row);
+    }
+    return { customers: Array.from(byId.values()) };
   }
 
-  async assertAgencyInScope(userId, agencyId) {
+  async assertAgencyInScope(userId, agencyId, callerAgencyId = null) {
     // Resolve a Supabase cloud UUID to the local SQLite id so that cloud ids
     // (e.g. user.agencyId from JWT) are accepted when they map to a local
     // agency the caller administers.
     const resolved = await this.resolveAgencyId(userId, agencyId);
     if (resolved) agencyId = resolved;
-    const scoped = await this.scopedAgencyIds(userId);
+    // Determine the caller's authorized agency from trusted server-side data.
+    // The JWT agencyId (callerAgencyId) takes precedence over local lookup.
+    let callerAgency;
+    if (callerAgencyId) {
+      callerAgency = { id: callerAgencyId };
+    } else {
+      callerAgency = await this.callerAgency(userId);
+    }
+    if (!callerAgency) {
+      throw new NotFoundError('Agency scope', agencyId);
+    }
+    const scoped = await this.scopedAgencyIds(userId, callerAgency.id);
     if (!scoped.includes(agencyId)) {
       let exists = false;
       try {
@@ -1213,7 +1254,7 @@ class AgencyControlService {
     }
   }
 
-  async createCustomer(userId, { name, agencyId }) {
+  async createCustomer(userId, { name, agencyId }, callerAgencyId = null) {
     const clean = String(name || '').trim();
     if (!clean || clean.length > 200) {
       throw new ValidationError('Customer validation failed.', { name: 'Name is required (max 200 characters).' });
@@ -1221,26 +1262,29 @@ class AgencyControlService {
     if (!agencyId) {
       throw new ValidationError('Customer validation failed.', { agencyId: 'An agency must be selected.' });
     }
-    // FIX (audit 2026-11-02): assertAgencyInScope and callerAgency are ASYNC;
-    // the former call sites skipped `await`, so the scope guard never ran (a
-    // Promise is always truthy) and `.company_id` was read off a Promise
-    // (undefined) → NOT NULL constraint failed: provider_company_id.
-    const caller = await this.callerAgency(userId);
-    // Resolve a Supabase cloud UUID (user.agencyId from JWT/frontend) to the
-    // local SQLite agency id before any scope check. This covers the case where
-    // callerAgency() cannot match (id-format mismatch between agencies.id and
-    // agency_administrators.agency_id) and the inline scoped.includes() check
-    // would otherwise miss the resolution.
+    // Resolve the caller's authorized agency from trusted server-side data.
+    // The JWT agencyId (callerAgencyId) is server-signed and takes precedence.
+    // Never trust frontend-provided agency IDs as authorization.
+    let caller = await this.callerAgency(userId);
+    if (!caller && callerAgencyId) {
+      caller = { id: callerAgencyId };
+    }
+    if (!caller) {
+      throw new NotFoundError('Agency scope', agencyId);
+    }
+    // Resolve a Supabase cloud UUID to the local SQLite id before scope check.
     const resolved = await this.resolveAgencyId(userId, agencyId);
     if (resolved) agencyId = resolved;
+    // Enforce agency authorization on the backend for every customer-creation
+    // request. The requested agency must belong to the caller's hierarchy.
+    await this.assertAgencyInScope(userId, agencyId, caller.id);
     // When the frontend sends a cloud UUID that cannot be resolved to a local
     // ID (e.g. the local agency doesn't have a matching agency_code), fall back
     // to the caller's own verified local agency. This prevents FK constraint
     // failures when inserting into customer_tenant_agencies.
-    if (isUuid(agencyId) && caller && caller.id && !isUuid(caller.id)) {
+    if (isUuid(agencyId) && caller.id && !isUuid(caller.id)) {
       agencyId = caller.id;
     }
-    await this.assertAgencyInScope(userId, agencyId);
     const dup = this.db.get('SELECT id FROM companies WHERE LOWER(name) = LOWER(?) LIMIT 1', [clean]);
     if (dup) {
       throw new ValidationError('Customer validation failed.', { name: `A company named "${clean}" already exists.` });
@@ -1249,10 +1293,23 @@ class AgencyControlService {
     // agency's own tenant company (company_id) and never a hardcoded 'default'.
     const providerCompanyId = (caller && (caller.provider_company_id || caller.company_id))
       || 'default';
-    const agencyExists = this.db.get('SELECT id FROM agencies WHERE id = ?', [agencyId]);
-    if (!agencyExists) {
-      throw new NotFoundError('Agency', agencyId);
+    // Register a stub agency for cloud-authenticated callers whose cloud UUID
+    // has no local agency_administrators mirror. Done ONLY after scope check
+    // passes, so it cannot be used to bypass authorization. Satisfies FK
+    // constraints on customer_tenant_agencies.agency_id.
+    if (!resolved && isUuid(agencyId) && !this.db.get('SELECT id FROM agencies WHERE id = ?', [agencyId])) {
+      try {
+        this.db.run(
+          'INSERT INTO agencies (id, agency_code, name, status, provider_company_id, company_id) VALUES (?, ?, ?, ?, ?, ?)',
+          [agencyId, agencyId, 'Cloud Agency', 'ACTIVE', 'default', 'default'],
+        );
+      } catch { /* ignore races; agencyExists check below will catch real conflicts */ }
     }
+    const agencyExists = this.db.get('SELECT id FROM agencies WHERE id = ?', [agencyId]);
+     if (!agencyExists) {
+       console.error('[AGENCY-NOT-FOUND-DIAG] fn=createCustomer lookup=agencies.byId targetId=%s userId=%s callerAgencyId=%s', agencyId, userId, callerAgencyId);
+       throw new NotFoundError('Agency', agencyId);
+     }
     const companyId = this.db.transaction(() => {
       const id = generateId('cmp');
       this.db.run('INSERT INTO companies (id, name, status) VALUES (?,?,?)', [id, clean, 'ACTIVE']);
@@ -1336,26 +1393,87 @@ class AgencyControlService {
     return { id: customerId, agencyId };
   }
 
-  async changeCustomerAccess(userId, customerId, { status }) {
+  async changeCustomerAccess(userId, customerId, { status }, callerAgencyId = null) {
     if (!['ACTIVE', 'SUSPENDED'].includes(status)) {
       throw new ValidationError('Invalid access status.', { status: 'Access must be ACTIVE or SUSPENDED.' });
     }
-    const current = this.db.get(
+    let current = this.db.get(
       'SELECT cta.agency_id FROM customer_tenant_agencies cta WHERE cta.company_id = ?',
       [customerId],
     );
+    if (!current) {
+      try {
+        const sb = await this._userScopedClient() || getSupabaseClient();
+        const { data, error } = await sb.from('customer_tenant_agencies').select('agency_id').eq('company_id', customerId).limit(1);
+        if (!error && data && data[0]) current = { agency_id: data[0].agency_id };
+      } catch { /* fall through */ }
+    }
     if (!current) throw new NotFoundError('Customer', customerId);
-    await this.assertAgencyInScope(userId, current.agency_id);
-    const company = this.db.get('SELECT status FROM companies WHERE id = ?', [customerId]);
-    if (company.status === status) {
+    await this.assertAgencyInScope(userId, current.agency_id, callerAgencyId);
+    // Read status from local first, then Supabase
+    let company = this.db.get('SELECT status FROM companies WHERE id = ?', [customerId]);
+    if (!company) {
+      try {
+        const sb = await this._userScopedClient() || getSupabaseClient();
+        const { data } = await sb.from('companies').select('status').eq('id', customerId).limit(1);
+        if (data && data[0]) company = data[0];
+      } catch { /* fall through */ }
+    }
+    if (company && company.status === status) {
       throw new ValidationError(`Customer is already ${status}.`);
     }
     this.db.run('UPDATE companies SET status = ? WHERE id = ?', [status, customerId]);
+    // Sync to Supabase
+    try {
+      const sb = await this._userScopedClient() || getSupabaseClient();
+      await sb.from('companies').update({ status }).eq('id', customerId);
+    } catch { /* best-effort */ }
     return { id: customerId, status };
   }
 
+  /** Fetch a single customer tenant by company id (for View Details). */
+  async getCustomer(userId, customerId, callerAgencyId = null) {
+    let current = this.db.get(
+      'SELECT cta.agency_id AS agency_id FROM customer_tenant_agencies cta WHERE cta.company_id = ?',
+      [customerId],
+    );
+    if (!current) {
+      try {
+        const sb = await this._userScopedClient() || getSupabaseClient();
+        const { data, error } = await sb.from('customer_tenant_agencies').select('agency_id').eq('company_id', customerId).limit(1);
+        if (!error && data && data[0]) current = { agency_id: data[0].agency_id };
+      } catch { /* fall through */ }
+    }
+    if (!current) throw new NotFoundError('Customer', customerId);
+    await this.assertAgencyInScope(userId, current.agency_id, callerAgencyId);
+    // Read company from local or Supabase
+    let company = this.db.get('SELECT id, name, status FROM companies WHERE id = ?', [customerId]);
+    if (!company) {
+      try {
+        const sb = await this._userScopedClient() || getSupabaseClient();
+        const { data } = await sb.from('companies').select('id, name, status').eq('id', customerId).limit(1);
+        if (data && data[0]) company = data[0];
+      } catch { /* fall through */ }
+    }
+    if (!company) throw new NotFoundError('Customer', customerId);
+    // Fetch administrators
+    const admins = this.db.all(
+      `SELECT id, full_name, email, username, status FROM users WHERE company_id = ? AND role = 'CUSTOMER_ADMIN'`,
+      [customerId],
+    ) || [];
+    return {
+      id: company.id,
+      name: company.name,
+      status: company.status,
+      agencyId: current.agency_id,
+      administrators: admins.map((a) => ({
+        id: a.id, fullName: a.full_name, email: a.email, username: a.username, status: a.status,
+      })),
+    };
+  }
+
   /** Rename a customer tenant (updates the underlying `companies` row). */
-  async renameCustomer(userId, customerId, { name, email, full_name }) {
+  async renameCustomer(userId, customerId, { name, email, full_name }, callerAgencyId = null) {
     const clean = String(name || '').trim();
     if (!clean || clean.length > 200) {
       throw new ValidationError('Customer validation failed.', { name: 'Name is required (max 200 characters).' });
@@ -1365,12 +1483,19 @@ class AgencyControlService {
     if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       throw new ValidationError('Customer validation failed.', { email: 'A valid email address is required.' });
     }
-    const current = this.db.get(
+    let current = this.db.get(
       'SELECT cta.agency_id AS agency_id FROM customer_tenant_agencies cta WHERE cta.company_id = ?',
       [customerId],
     );
+    if (!current) {
+      try {
+        const sb = await this._userScopedClient() || getSupabaseClient();
+        const { data, error } = await sb.from('customer_tenant_agencies').select('agency_id').eq('company_id', customerId).limit(1);
+        if (!error && data && data[0]) current = { agency_id: data[0].agency_id };
+      } catch { /* fall through */ }
+    }
     if (!current) throw new NotFoundError('Customer', customerId);
-    await this.assertAgencyInScope(userId, current.agency_id);
+    await this.assertAgencyInScope(userId, current.agency_id, callerAgencyId);
     const dup = this.db.get('SELECT id FROM companies WHERE LOWER(name) = LOWER(?) AND id != ? LIMIT 1', [clean, customerId]);
     if (dup) {
       throw new ValidationError('Customer validation failed.', { name: `A company named "${clean}" already exists.` });
@@ -1406,17 +1531,39 @@ class AgencyControlService {
   /** Remove a customer tenant: deletes the agency mapping + history rows. The
    *  `companies` row is intentionally KEPT — other modules (contacts, deals,
    *  billing) reference it; only the tenant assignment is removed. */
-  async removeCustomer(userId, customerId) {
-    const current = this.db.get(
+  async removeCustomer(userId, customerId, callerAgencyId = null) {
+    // Look up the relationship locally first; fall back to Supabase for
+    // cloud-created tenants that have no local mirror.
+    let current = this.db.get(
       'SELECT cta.agency_id AS agency_id FROM customer_tenant_agencies cta WHERE cta.company_id = ?',
       [customerId],
     );
+    if (!current) {
+      try {
+        const sb = await this._userScopedClient() || getSupabaseClient();
+        const { data, error } = await sb
+          .from('customer_tenant_agencies')
+          .select('agency_id')
+          .eq('company_id', customerId)
+          .limit(1);
+        if (!error && data && data[0]) current = { agency_id: data[0].agency_id };
+      } catch { /* fall through to NotFoundError */ }
+    }
     if (!current) throw new NotFoundError('Customer', customerId);
-    await this.assertAgencyInScope(userId, current.agency_id);
-    this.db.transaction(() => {
-      this.db.run('DELETE FROM customer_tenant_agencies WHERE company_id = ?', [customerId]);
-      this.db.run('DELETE FROM customer_tenant_agency_history WHERE company_id = ?', [customerId]);
-    })();
+    await this.assertAgencyInScope(userId, current.agency_id, callerAgencyId);
+    // Delete locally (best-effort)
+    try {
+      this.db.transaction(() => {
+        this.db.run('DELETE FROM customer_tenant_agencies WHERE company_id = ?', [customerId]);
+        this.db.run('DELETE FROM customer_tenant_agency_history WHERE company_id = ?', [customerId]);
+      })();
+    } catch { /* no local mirror — ok */ }
+    // Delete from Supabase
+    try {
+      const sb = await this._userScopedClient() || getSupabaseClient();
+      await sb.from('customer_tenant_agencies').delete().eq('company_id', customerId);
+      await sb.from('customer_tenant_agency_history').delete().eq('company_id', customerId);
+    } catch { /* best-effort */ }
     return { id: customerId, deleted: true };
   }
 
@@ -1467,14 +1614,21 @@ class AgencyControlService {
    *  to that company, mirroring how agency admins join the agency's own
    *  tenant. Role 'CUSTOMER_ADMIN' scopes them to their own tenant's data.
    *  No agency_administrators link (that table is agency-specific). */
-  async addCustomerAdmin(userId, customerId, { fullName, email, username, password }) {
+  async addCustomerAdmin(userId, customerId, { fullName, email, username, password }, callerAgencyId = null) {
     // 1. Customer must exist and be in the caller's scope.
-    const current = this.db.get(
+    let current = this.db.get(
       'SELECT cta.agency_id AS agency_id FROM customer_tenant_agencies cta WHERE cta.company_id = ?',
       [customerId],
     );
+    if (!current) {
+      try {
+        const sb = await this._userScopedClient() || getSupabaseClient();
+        const { data, error } = await sb.from('customer_tenant_agencies').select('agency_id').eq('company_id', customerId).limit(1);
+        if (!error && data && data[0]) current = { agency_id: data[0].agency_id };
+      } catch { /* fall through */ }
+    }
     if (!current) throw new NotFoundError('Customer', customerId);
-    await this.assertAgencyInScope(userId, current.agency_id);
+    await this.assertAgencyInScope(userId, current.agency_id, callerAgencyId);
 
     const clean = {
       fullName: String(fullName || '').trim(),

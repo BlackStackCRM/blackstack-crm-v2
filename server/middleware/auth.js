@@ -21,11 +21,33 @@ const { resolveCallerCloud } = require('../services/rbac.service');
 async function refreshSessionAuthorization(session, db = getConn()) {
   // Session MUST have validated cloud hierarchyRole claim (all 1G+ tokens)
   if (session.hierarchyRole !== undefined && session.hierarchyRole !== null) {
-    session.permissions = Array.from(new Set(permissionsForHierarchyRole(session.hierarchyRole)));
-    // Mother Company named grants are resolved from Supabase on EVERY request
-    // (never the local mirror), so grant/revoke changes take effect immediately.
-    if (session.hierarchyRole === 'platform') {
-      await refreshMotherCompanyPermissions(session);
+    // Mother Company / platform: grant explicit named mother_company.* grants
+    // (never the '*' wildcard for MC controls). The JWT hierarchyRole claim is
+    // the authoritative signal, but the local mirror (users.role='ADMIN',
+    // company_id='default') is the fallback platform identity used by
+    // isPlatformAccount()/requireLiveMotherCompanyAdmin(). Honor it here too so
+    // the permission array is populated even when the cloud MC identity has not
+    // (yet) stamped the JWT with 'platform'. Mother Company must always retain
+    // full administrative access.
+    let isPlatform = session.hierarchyRole === 'platform';
+    let platformViaLocalDb = false;
+    if (!isPlatform) {
+      try {
+        const { resolveCaller } = require('../services/rbac.service');
+        const caller = resolveCaller(db, { userId: session.userId });
+        platformViaLocalDb = !!(caller && caller.role === 'platform');
+        isPlatform = platformViaLocalDb;
+      } catch { /* local DB unavailable — stay with the JWT role */ }
+    }
+    if (isPlatform) {
+      // Normalize the claim so role boundaries (requirePermission uses
+      // req.user.hierarchyRole) see the platform tier for existing sessions
+      // whose JWT was issued before the cloud stamped 'platform'.
+      session.hierarchyRole = 'platform';
+      session.permissions = Array.from(new Set(permissionsForHierarchyRole('platform')));
+      await refreshMotherCompanyPermissions(session, { platformViaLocalDb });
+    } else {
+      session.permissions = Array.from(new Set(permissionsForHierarchyRole(session.hierarchyRole)));
     }
     return session;
   }
@@ -43,7 +65,7 @@ async function refreshSessionAuthorization(session, db = getConn()) {
 // Fail-closed: if the RPC is unavailable (not yet deployed) the deterministic
 // platform grant set is used as a compatibility fallback; active status is still
 // enforced independently by assertUserStillValid() on every request.
-async function refreshMotherCompanyPermissions(session) {
+async function refreshMotherCompanyPermissions(session, opts = {}) {
   const tokenPermissions = Array.isArray(session.permissions) ? session.permissions : [];
   const withoutMc = tokenPermissions.filter((code) => (
     typeof code === 'string' && !code.startsWith('mother_company.')
@@ -51,27 +73,38 @@ async function refreshMotherCompanyPermissions(session) {
 
   let mcPermissions = [];
   let rpcOk = false;
-  try {
-    const token = await getUserAccessToken();
-    if (token) {
-      const client = supabaseCreateClient(getSupabaseUrl(), getAnonKey(), {
-        global: { headers: { Authorization: `Bearer ${token}` } },
-        auth: { persistSession: false, autoRefreshToken: false },
-      });
-      const res = await client.rpc('current_mc_permissions');
-      if (!res.error && Array.isArray(res.data)) {
-        mcPermissions = res.data.filter((c) => typeof c === 'string' && c.startsWith('mother_company.'));
-        rpcOk = true;
-      }
-    }
-  } catch (e) {
-    console.warn('[auth] current_mc_permissions RPC failed:', e.message);
-  }
-
-  if (!rpcOk) {
-    // Compatibility fallback (pre-RPC-deploy): deterministic platform grants.
+  // When platform is established via the local mirror (role='ADMIN',
+  // company_id='default') rather than the cloud JWT claim, the local mirror is
+  // the authority — grant the full deterministic Mother Company set without a
+  // cloud round-trip. Never weaken Mother Company access.
+  if (opts.platformViaLocalDb) {
     const { ALL_MOTHER_COMPANY_PERMISSIONS } = require('./motherCompany');
     mcPermissions = ALL_MOTHER_COMPANY_PERMISSIONS.slice();
+  } else {
+    try {
+      const token = await getUserAccessToken();
+      if (token) {
+        const client = supabaseCreateClient(getSupabaseUrl(), getAnonKey(), {
+          global: { headers: { Authorization: `Bearer ${token}` } },
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+        const res = await client.rpc('current_mc_permissions');
+        if (!res.error && Array.isArray(res.data)) {
+          mcPermissions = res.data.filter((c) => typeof c === 'string' && c.startsWith('mother_company.'));
+          rpcOk = true;
+        }
+      }
+    } catch (e) {
+      console.warn('[auth] current_mc_permissions RPC failed:', e.message);
+    }
+
+    if (!rpcOk || mcPermissions.length === 0) {
+      // Compatibility fallback: deterministic platform grants. Mother Company
+      // must always retain full administrative access — an empty RPC result
+      // (misconfigured mother_company_admins) must not deny it.
+      const { ALL_MOTHER_COMPANY_PERMISSIONS } = require('./motherCompany');
+      mcPermissions = ALL_MOTHER_COMPANY_PERMISSIONS.slice();
+    }
   }
 
   session.permissions = Array.from(new Set([...withoutMc, ...mcPermissions]));
@@ -248,11 +281,15 @@ async function authMiddleware(req, res, next) {
     req.user = session;
     return next();
   }
-  const [validitySettled] = await Promise.allSettled([
-    assertUserStillValid(session),
-    refreshSessionAuthorization(session),
-  ]);
-  if (validitySettled.status === 'rejected') throw validitySettled.reason;
+  // Normalize hierarchyRole BEFORE the account-validity check. A stale JWT
+  // (issued before the cloud stamped 'platform') may carry hierarchyRole
+  // 'customer_tenant' for a Mother Company admin. refreshSessionAuthorization
+  // corrects it to 'platform' via the local mirror; assertUserStillValid then
+  // uses the correct platform tier for its Mother Company service-role
+  // fallback instead of querying the profiles table (which has no platform
+  // row) and fail-closing with NO_PROFILE.
+  await refreshSessionAuthorization(session);
+  await assertUserStillValid(session);
   if (session.sessionId) {
     const tracked = getConn().get('SELECT revoked_at FROM auth_sessions WHERE session_id=?', [session.sessionId]);
     if (tracked && tracked.revoked_at) throw new AuthenticationError('Session has been revoked');

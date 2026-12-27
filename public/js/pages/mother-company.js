@@ -267,6 +267,7 @@ window.PageModules.motherCompany = {
         <option value="ACTIVE">Active</option>
         <option value="SUSPENDED">Suspended</option>
         <option value="TERMINATED">Terminated</option>
+        ${type === 'customer_tenant' ? '<option value="ARCHIVED">Archived</option>' : ''}
       </select>
       ${canCreateCT ? `
         <button id="mc-new-customer" class="px-4 py-2 rounded-lg border border-outline-variant text-body-sm font-medium hover:bg-surface-container-high">
@@ -548,6 +549,7 @@ window.PageModules.motherCompany = {
       PENDING: 'bg-warning/15 text-warning border-warning/30',
       SUSPENDED: 'bg-error/15 text-error border-error/30',
       TERMINATED: 'bg-on-surface-variant/15 text-on-surface-variant border-on-surface-variant/30',
+      ARCHIVED: 'bg-outline-variant/15 text-outline-variant border-outline-variant/30',
     };
     return `<span class="px-2 py-0.5 rounded-full text-[11px] font-medium border ${map[status] || map.TERMINATED}">${this.esc(status)}</span>`;
   },
@@ -610,7 +612,7 @@ window.PageModules.motherCompany = {
           <td class="px-4 py-3">${this.badge(a.status)}</td>
           <td class="px-4 py-3 text-on-surface-variant">${a.createdAt ? String(a.createdAt).slice(0, 10) : '<span class="opacity-60">—</span>'}</td>
           <td class="px-4 py-3 text-right">
-            ${this.renderActionMenu(a.id, a, canStatus, canAdmins, canEdit, canSubAgencies, canCustomers)}
+            ${this.renderActionMenu(a.id, a, canStatus, canAdmins, canEdit, canSubAgencies, canCustomers, type)}
           </td>
         </tr>`).join('');
     } else if (type === 'sub_agency') {
@@ -639,7 +641,7 @@ window.PageModules.motherCompany = {
           <td class="px-4 py-3">${this.badge(a.status)}</td>
           <td class="px-4 py-3 text-on-surface-variant">${a.createdAt ? String(a.createdAt).slice(0, 10) : '<span class="opacity-60">—</span>'}</td>
           <td class="px-4 py-3 text-right">
-            ${this.renderActionMenu(a.id, a, canStatus, canAdmins, canEdit, canSubAgencies, canCustomers)}
+            ${this.renderActionMenu(a.id, a, canStatus, canAdmins, canEdit, canSubAgencies, canCustomers, type)}
           </td>
         </tr>`).join('');
     } else {
@@ -669,7 +671,7 @@ window.PageModules.motherCompany = {
           <td class="px-4 py-3">${this.badge(a.status)}</td>
           <td class="px-4 py-3 text-on-surface-variant">${a.createdAt ? String(a.createdAt).slice(0, 10) : '<span class="opacity-60">—</span>'}</td>
           <td class="px-4 py-3 text-right">
-            ${this.renderActionMenu(a.id, a, canStatus, canAdmins, canEdit, canSubAgencies, canCustomers)}
+            ${this.renderActionMenu(a.id, a, canStatus, canAdmins, canEdit, canSubAgencies, canCustomers, type)}
           </td>
         </tr>`).join('');
     }
@@ -703,7 +705,7 @@ window.PageModules.motherCompany = {
     this.attachTabActions(type, canStatus, canAdmins, canEdit, canSubAgencies, canCustomers);
   },
 
-  renderActionMenu(id, account, canStatus, canAdmins, canEdit, canSubAgencies, canCustomers) {
+  renderActionMenu(id, account, canStatus, canAdmins, canEdit, canSubAgencies, canCustomers, type) {
     return `
       <div class="relative inline-block text-left">
         <button data-mc-actions="${this.esc(id)}" class="rounded border border-outline-variant px-2 py-1 text-body-sm">Actions</button>
@@ -714,7 +716,11 @@ window.PageModules.motherCompany = {
           ${canAdmins ? `<button data-action="reset-password" data-id="${this.esc(id)}" class="block w-full text-left px-3 py-2 text-body-sm hover:bg-surface-container-high">Reset Admin Password</button>` : ''}
           ${canStatus && account.status !== 'ACTIVE' && account.status !== 'TERMINATED' ? `<button data-action="activate" data-id="${this.esc(id)}" class="block w-full text-left px-3 py-2 text-body-sm text-success hover:bg-surface-container-high">Activate</button>` : ''}
           ${canStatus && account.status === 'ACTIVE' ? `<button data-action="suspend" data-id="${this.esc(id)}" class="block w-full text-left px-3 py-2 text-body-sm text-error hover:bg-surface-container-high">Suspend</button>` : ''}
-          ${canEdit ? `<button data-action="archive" data-id="${this.esc(id)}" class="block w-full text-left px-3 py-2 text-body-sm text-error hover:bg-surface-container-high">Archive</button>` : ''}
+          ${type === 'customer_tenant' && account.status === 'ARCHIVED'
+            ? `<button data-action="unarchive" data-id="${this.esc(id)}" class="block w-full text-left px-3 py-2 text-body-sm text-success hover:bg-surface-container-high">Unarchive</button>`
+            : canEdit
+              ? `<button data-action="archive" data-id="${this.esc(id)}" class="block w-full text-left px-3 py-2 text-body-sm text-error hover:bg-surface-container-high">Archive</button>`
+              : ''}
         </div>
       </div>`;
   },
@@ -803,7 +809,11 @@ window.PageModules.motherCompany = {
         else if (action === 'reset-password') this.openResetPasswordModal(id);
         else if (action === 'activate') this.changeStatus(id, 'ACTIVE');
         else if (action === 'suspend') this.changeStatus(id, 'SUSPENDED');
-        else if (action === 'archive') this.archiveAgency(id);
+        else if (action === 'archive') {
+          if (type === 'customer_tenant') this.archiveCustomerTenant(id);
+          else this.archiveAgency(id);
+        }
+        else if (action === 'unarchive') this.unarchiveCustomerTenant(id);
       });
     });
     host.querySelectorAll('[data-mc-select]').forEach((box) => {
@@ -881,6 +891,34 @@ window.PageModules.motherCompany = {
     el.textContent = message;
     document.body.appendChild(el);
     setTimeout(() => el.remove(), 2500);
+  },
+
+  async archiveCustomerTenant(id) {
+    if (!window.confirm('WARNING: This will archive the customer/tenant. Archived accounts are hidden from the dashboard but all history is retained. This can be reversed via Unarchive. Are you sure?')) return;
+    try {
+      await window.API.patch(`/mother-company/customer-tenants/${id}/archive`);
+      const state = this.getTab();
+      state.selectedIds = state.selectedIds.filter((x) => x !== id);
+      this.showToast('Customer/tenant archived.');
+      await this.loadAccounts();
+    } catch (e) {
+      const msg = this.describe(e);
+      this.showError(msg);
+    }
+  },
+
+  async unarchiveCustomerTenant(id) {
+    if (!window.confirm('WARNING: This will restore the archived customer/tenant to the active list. Are you sure?')) return;
+    try {
+      await window.API.patch(`/mother-company/customer-tenants/${id}/unarchive`);
+      const state = this.getTab();
+      state.selectedIds = state.selectedIds.filter((x) => x !== id);
+      this.showToast('Customer/tenant restored.');
+      await this.loadAccounts();
+    } catch (e) {
+      const msg = this.describe(e);
+      this.showError(msg);
+    }
   },
 
   async archiveAgency(id) {

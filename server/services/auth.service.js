@@ -587,8 +587,24 @@ class AuthService {
     }
 
     const p = result.profile;
-    const permissions = permissionsForHierarchyRole(p.role);
-    return this._cloudProfilePayload(p, permissions);
+    // The Supabase profiles table cannot carry a 'platform' role (its CHECK
+    // constraint only allows agency/sub_agency/customer_tenant). When the cloud
+    // MC identity has not (yet) stamped the profile as platform, fall back to
+    // the local Mother Company mirror: users.role='ADMIN' + company_id='default'
+    // is the canonical BlackStack Mother Company administrator (bootstrapped by
+    // motherCompanyBootstrap). This is the authoritative local identity, not a
+    // generic local-login fallback — every other role still comes from Supabase.
+    let role = p.role;
+    if (role !== 'platform') {
+      try {
+        const localUser = this.conn.get('SELECT role, company_id FROM users WHERE id = ? LIMIT 1', [context.userId]);
+        if (localUser && localUser.role === 'ADMIN' && localUser.company_id === 'default') {
+          role = 'platform';
+        }
+      } catch { /* local DB unavailable — keep the Supabase role */ }
+    }
+    const permissions = permissionsForHierarchyRole(role);
+    return this._cloudProfilePayload({ ...p, role }, permissions);
   }
 
   /** Cloud-sourced profile payload — preserves the existing response shape. */

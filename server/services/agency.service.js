@@ -313,16 +313,18 @@ class AgencyService {
     // NotFoundError's signature is (entity, id) — passing a single message string
     // renders as "<entity> with ID undefined not found", which hid which lookup
     // had failed. Passing the real id keeps the error actionable.
-    if (!agency) {
-      throw new NotFoundError('Agency', id);
-    }
+     if (!agency) {
+       console.error('[AGENCY-NOT-FOUND-DIAG] fn=getForCompany lookup=agencies.byId targetId=%s providerCompanyId=%s', id, providerCompanyId);
+       throw new NotFoundError('Agency', id);
+     }
     // Scoped on provider_company_id, NOT company_id: the latter is the agency's
     // own tenant and never equals the Mother Company's id.
     // Cross-tenant access is reported as NOT FOUND rather than FORBIDDEN, because
     // a 403 would confirm that an agency with this id exists elsewhere.
-    if (agency.provider_company_id !== providerCompanyId) {
-      throw new NotFoundError('Agency', id);
-    }
+     if (agency.provider_company_id !== providerCompanyId) {
+       console.error('[AGENCY-NOT-FOUND-DIAG] fn=_seedTrialSubscription providerMismatch targetId=%s providerCompanyId=%s', id, providerCompanyId);
+       throw new NotFoundError('Agency', id);
+     }
     return agency;
   }
 
@@ -531,9 +533,10 @@ class AgencyService {
       }
       if (byCode.data && byCode.data[0]) {
         data = byCode.data;
-      } else {
-        throw new NotFoundError('Agency', id);
-      }
+       } else {
+         console.error('[AGENCY-NOT-FOUND-DIAG] fn=getByIdFromSupabase lookup=agencies.byCode targetId=%s', id);
+         throw new NotFoundError('Agency', id);
+       }
     }
 
     const agency = data[0];
@@ -1232,27 +1235,27 @@ class AgencyService {
         const { data, error } = await supabaseClient
           .from('agencies')
           .select('id, agency_code, provider_company_id, status')
-          .eq('agency_code', agencyId)
-          .limit(1);
-        if (error) throw new AppError(error.message || 'Supabase agency lookup failed', 'SUPABASE_AGENCY_LOOKUP_FAILED', 502);
-        if (!data || !data[0]) throw new NotFoundError('Agency', agencyId);
-        cloudAgencyId = data[0].id;
+         .eq('agency_code', agencyId)
+         .limit(1);
+         if (error) throw new AppError(error.message || 'Supabase agency lookup failed', 'SUPABASE_AGENCY_LOOKUP_FAILED', 502);
+         if (!data || !data[0]) { console.error('[AGENCY-NOT-FOUND-DIAG] fn=createCustomerTenantSupabaseFirst lookup=agencies.byCode targetId=%s providerCompanyId=%s', agencyId, providerCompanyId); throw new NotFoundError('Agency', agencyId); }
+         cloudAgencyId = data[0].id;
       } else {
         const { data, error } = await supabaseClient
           .from('agencies')
           .select('id, agency_code, provider_company_id, status')
-          .eq('id', agencyId)
-          .limit(1);
-        if (error) throw new AppError(error.message || 'Supabase agency fetch failed', 'SUPABASE_AGENCY_FETCH_FAILED', 502);
-        if (!data || !data[0]) throw new NotFoundError('Agency', agencyId);
-        cloudAgencyId = data[0].id;
+         .eq('id', agencyId)
+         .limit(1);
+         if (error) throw new AppError(error.message || 'Supabase agency fetch failed', 'SUPABASE_AGENCY_FETCH_FAILED', 502);
+         if (!data || !data[0]) { console.error('[AGENCY-NOT-FOUND-DIAG] fn=createCustomerTenantSupabaseFirst lookup=agencies.byId targetId=%s providerCompanyId=%s', agencyId, providerCompanyId); throw new NotFoundError('Agency', agencyId); }
+         cloudAgencyId = data[0].id;
       }
       const agencyRow = (await supabaseClient
         .from('agencies')
         .select('id, provider_company_id')
         .eq('id', cloudAgencyId)
         .limit(1)).data;
-      if (!agencyRow || !agencyRow[0]) throw new NotFoundError('Agency', cloudAgencyId);
+       if (!agencyRow || !agencyRow[0]) { console.error('[AGENCY-NOT-FOUND-DIAG] fn=createCustomerTenantSupabaseFirst lookup=agencies.byId targetId=%s providerCompanyId=%s', cloudAgencyId, providerCompanyId); throw new NotFoundError('Agency', cloudAgencyId); }
       distributionAgencyId = cloudAgencyId; // The DA IS its own owning DA
       effectiveProviderCompanyId = agencyRow[0].provider_company_id;
       if (String(effectiveProviderCompanyId || '') !== String(providerCompanyId || '')) {

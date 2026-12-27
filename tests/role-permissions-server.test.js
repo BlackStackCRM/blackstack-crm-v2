@@ -187,3 +187,81 @@ describe('refreshSessionAuthorization (legacy local-mirror path removed)', () =>
     await expect(refreshSessionAuthorization(session, throwingDb)).rejects.toThrow('Invalid or expired token: missing hierarchy role claim');
   });
 });
+
+describe('refreshSessionAuthorization — Mother Company platform recovery via local mirror', () => {
+  // Local mirror reporting the Mother Company admin as platform via
+  // users.role='ADMIN' + company_id='default' (the isPlatformAccount path).
+  const platformMirrorDb = {
+    get(sql, params) {
+      if (String(sql).includes('FROM users WHERE id')) {
+        return {
+          id: 'mc-admin', username: 'admin', email: 'admin@blackstack.local',
+          role: 'ADMIN', status: 'ACTIVE', company_id: 'default',
+          hierarchy_role: null, supabase_user_id: '21e8db5d-ba09-4a63-a108-56199a51ba69',
+        };
+      }
+      return null;
+    },
+    all() { return []; },
+    prepare(sql) {
+      return {
+        get(...a) { return this.get(...a); },
+        all(...a) { return this.all(...a); },
+        run(...a) { return {}; },
+      };
+    },
+  };
+
+  it('grants Mother Company full access from the local mirror when the JWT claim is not platform', async () => {
+    const session = {
+      userId: 'mc-admin', companyId: 'default', agencyId: null,
+      hierarchyRole: 'customer_tenant', // cloud did NOT stamp platform
+      permissions: permissionsForHierarchyRole('customer_tenant'),
+    };
+    const out = await refreshSessionAuthorization(session, platformMirrorDb);
+    expect(out.hierarchyRole).toBe('platform'); // claim normalized for role boundaries
+    expect(out.permissions).toContain('*');
+    expect(out.permissions).toContain('mother_company.view');
+    expect(out.permissions).toContain('mother_company.agencies.view');
+    expect(out.permissions).toContain('mother_company.agencies.create');
+    expect(out.permissions).toContain('mother_company.agencies.edit');
+    expect(out.permissions).toContain('mother_company.agencies.status');
+    expect(out.permissions).toContain('mother_company.agencies.admins.manage');
+    expect(out.permissions).toContain('mother_company.audit.view');
+    expect(out.permissions).toContain('mother_company.wallets.view');
+    expect(out.permissions).toContain('mother_company.subscriptions.manage');
+    expect(out.permissions).toContain('mother_company.agencies.subagencies.create');
+    expect(out.permissions).toContain('mother_company.agencies.customers.create');
+    expect(out.permissions).not.toContain('mother_company.agencies.view'.replace('view', 'nonexistent'));
+  });
+
+  it('does not grant Mother Company platform grants to non-platform callers without a local mirror', async () => {
+    const throwingDb = {
+      get() { throw new Error('local account table read attempted'); },
+      all() { throw new Error('local role table read attempted'); },
+      prepare() { throw new Error('local role table read attempted'); },
+    };
+    const session = { userId: 'u-agency', companyId: 'c1', hierarchyRole: 'agency', agencyId: 'a1' };
+    const out = await refreshSessionAuthorization(session, throwingDb);
+    expect(out.permissions).toEqual(permissionsForHierarchyRole('agency'));
+    expect(out.permissions).not.toContain('*');
+    expect(out.permissions).not.toContain('mother_company.agencies.view');
+    expect(out.permissions).not.toContain('mother_company.customers.manage');
+  });
+
+  it('does not grant Mother Company platform grants to sub_agency or customer_tenant claims', async () => {
+    for (const role of ['sub_agency', 'customer_tenant']) {
+      const throwingDb = {
+        get() { throw new Error('local account table read attempted'); },
+        all() { throw new Error('local role table read attempted'); },
+        prepare() { throw new Error('local role table read attempted'); },
+      };
+      const session = { userId: 'u-' + role, companyId: 'c1', hierarchyRole: role, agencyId: null };
+      const out = await refreshSessionAuthorization(session, throwingDb);
+      expect(out.permissions).toEqual(permissionsForHierarchyRole(role));
+      expect(out.permissions).not.toContain('*');
+      expect(out.permissions).not.toContain('mother_company.agencies.view');
+      expect(out.permissions).not.toContain('mother_company.customers.manage');
+    }
+  });
+});

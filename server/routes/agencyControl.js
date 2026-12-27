@@ -13,6 +13,7 @@ const { authMiddleware } = require('../middleware/auth');
 const { requirePermission } = require('../middleware/rbac');
 const { getConn } = require('../utils/db');
 const { AgencyControlService } = require('../services/agencyControl.service');
+const { ValidationError } = require('../utils/errors');
 const { successResponse } = require('../utils/response');
 
 const router = express.Router();
@@ -279,6 +280,18 @@ router.post('/sub-agencies/:id/reset-password',
     }
   });
 
+router.get('/customers/:id',
+  authMiddleware,
+  requirePermission('agency_control.customers.manage'),
+  [param('id').isString().notEmpty()],
+  validate,
+  async (req, res, next) => {
+    try {
+      const customer = await svc().getCustomer(req.user.userId, req.params.id, req.user.agencyId);
+      res.json(successResponse({ customer }));
+    } catch (err) { next(err); }
+  });
+
 // ── Customer tenants ─────────────────────────────────────────────────────────
 
 router.get('/customers',
@@ -289,7 +302,7 @@ router.get('/customers',
       // FIX (audit): listCustomers is async (scope resolution awaits the
       // caller-agency lookup); the route must await it or the response serialises
       // a Promise → `{}` body / serialisation warnings instead of customer rows.
-      const data = await svc().listCustomers(req.user.userId);
+      const data = await svc().listCustomers(req.user.userId, req.user.agencyId);
       res.json(successResponse(data));
     } catch (err) {
       next(err);
@@ -316,7 +329,7 @@ router.post('/customers',
       // wasn't active produced agencyId: undefined → misleading "An agency
       // must be selected" validation error. Accept both.
       const agencyId = payload.agency_id || payload.agencyId;
-      const customer = await svc().createCustomer(req.user.userId, { name: payload.name, agencyId });
+      const customer = await svc().createCustomer(req.user.userId, { name: payload.name, agencyId }, req.user.agencyId);
       res.status(201).json(successResponse({ customer }, 201));
     } catch (err) {
       next(err);
@@ -388,7 +401,7 @@ router.post('/customers/:id/access',
   async (req, res, next) => {
     try {
       // FIX (audit): changeCustomerAccess is async — await it.
-      const customer = await svc().changeCustomerAccess(req.user.userId, req.params.id, req.body || {});
+      const customer = await svc().changeCustomerAccess(req.user.userId, req.params.id, req.body || {}, req.user.agencyId);
       res.json(successResponse({ customer }));
     } catch (err) {
       next(err);
@@ -404,7 +417,7 @@ router.put('/customers/:id',
   validate,
   async (req, res, next) => {
     try {
-      const customer = await svc().renameCustomer(req.user.userId, req.params.id, req.body || {});
+      const customer = await svc().renameCustomer(req.user.userId, req.params.id, req.body || {}, req.user.agencyId);
       res.json(successResponse({ customer }));
     } catch (err) { next(err); }
   });
@@ -416,7 +429,7 @@ router.delete('/customers/:id',
   validate,
   async (req, res, next) => {
     try {
-      await svc().removeCustomer(req.user.userId, req.params.id);
+       await svc().removeCustomer(req.user.userId, req.params.id, req.user.agencyId);
       res.json(successResponse({ deleted: true }));
     } catch (err) { next(err); }
   });
@@ -444,7 +457,7 @@ router.post('/customers/:id/administrators',
         username: b.username,
         password: b.password,
       };
-      const admin = await svc().addCustomerAdmin(req.user.userId, req.params.id, payload);
+      const admin = await svc().addCustomerAdmin(req.user.userId, req.params.id, payload, req.user.agencyId);
       // No password material in the response.
       res.status(201).json(successResponse({ admin }, 201));
     } catch (err) { next(err); }

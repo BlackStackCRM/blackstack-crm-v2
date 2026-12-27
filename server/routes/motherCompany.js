@@ -280,7 +280,8 @@ router.get('/accounts',
               customer_tenant_agencies!customer_tenant_agencies_company_id_fkey(agency_id, provider_company_id, assigned_at)
             `)
             .eq('customer_tenant_agencies.provider_company_id', req.user.companyId)
-            .neq('id', 'default');
+            .neq('id', 'default')
+            .neq('status', 'ARCHIVED');
           if (excludedIds.length) q = q.not('id', 'in', `(${excludedIds.join(',')})`);
           return q.order('created_at', { ascending: false });
         };
@@ -290,7 +291,8 @@ router.get('/accounts',
           .from('companies')
           .select('id, customer_tenant_agencies!customer_tenant_agencies_company_id_fkey(provider_company_id)', { count: 'exact', head: true })
           .eq('customer_tenant_agencies.provider_company_id', req.user.companyId)
-          .neq('id', 'default');
+          .neq('id', 'default')
+          .neq('status', 'ARCHIVED');
         if (excludedIds.length) countQ = countQ.not('id', 'in', `(${excludedIds.join(',')})`);
 
         if (req.query.search) {
@@ -887,8 +889,11 @@ router.post('/agencies/:id/administrators/:adminId/reset-password',
       if (!mcClient) throw new AppError('Supabase client unavailable', 'SUPABASE_CLIENT_UNAVAILABLE', 503);
 
       // Verify agency exists in Supabase and belongs to this provider.
-      const agency = await service.getByIdFromSupabase(req.params.id, mcClient);
-      if (!agency) throw new NotFoundError('Agency', req.params.id);
+       const agency = await service.getByIdFromSupabase(req.params.id, mcClient);
+       if (!agency) {
+         console.error('[AGENCY-NOT-FOUND-DIAG] route=motherCompany resetAgencyAdminPassword method=POST targetId=%s callerRole=%s callerCompanyId=%s callerAgencyId=%s providerCompanyId=%s', req.params.id, req.user && req.user.role, req.user && req.user.companyId, req.user && req.user.agencyId, req.user && req.user.companyId);
+         throw new NotFoundError('Agency', req.params.id);
+       }
 
       // Fetch administrators from Supabase to find the matching admin.
       const administrators = await service.listAdministratorsFromSupabase(agency.id, mcClient);
@@ -1054,7 +1059,10 @@ async function resolveCloudAgencyId(mcClient, idOrCode) {
     .eq('agency_code', idOrCode)
     .limit(1);
   if (error) throw new AppError(error.message || 'Supabase lookup failed', 'SUPABASE_AGENCY_LOOKUP_FAILED', 502);
-  if (!data || !data[0]) throw new NotFoundError('Agency', idOrCode);
+   if (!data || !data[0]) {
+     console.error('[AGENCY-NOT-FOUND-DIAG] fn=resolveCloudAgencyId lookup=agencies.byAgencyCode targetId=%s', idOrCode);
+     throw new NotFoundError('Agency', idOrCode);
+   }
   return data[0].id;
 }
 
@@ -1080,7 +1088,10 @@ async function getAgencyAndEnforceProvider(mcClient, cloudAgencyId, callerCompan
   }
 
   if (error) throw new AppError(error.message || 'Supabase agency lookup failed', 'SUPABASE_AGENCY_LOOKUP_FAILED', 502);
-  if (!data || data.length === 0) throw new NotFoundError('Agency', cloudAgencyId);
+   if (!data || data.length === 0) {
+     console.error('[AGENCY-NOT-FOUND-DIAG] fn=getAgencyAndEnforceProvider lookup=agencies.byId targetId=%s callerCompanyId=%s', cloudAgencyId, callerCompanyId);
+     throw new NotFoundError('Agency', cloudAgencyId);
+   }
   const agency = data[0];
   // Provider isolation: service-role bypasses RLS, so enforce server-side.
   if (agency.provider_company_id !== callerCompanyId) {
@@ -1260,6 +1271,52 @@ router.patch('/agencies/archive',
       }
 
       res.json(successResponse(results));
+    } catch (err) { next(err); }
+  });
+
+// ── Customer Tenant archive / unarchive ──────────────────────────────────────
+// Customer tenants are company rows + customer_tenant_agencies mappings (NOT
+// agencies). Archive sets companies.status = 'ARCHIVED'; Unarchive restores to
+// 'ACTIVE'. No rows are deleted — account ID, identity, credentials, mappings
+// and history are all preserved. Archived tenants are excluded from the active
+// customer-tenant listing (see GET /accounts, type=customer_tenant).
+//
+// Provider isolation: the caller's provider_company_id must match the
+// customer_tenant_agencies.provider_company_id. The service-role client bypasses
+// RLS, so this is enforced server-side.
+router.patch('/customer-tenants/:id/archive',
+  requireMotherCompany(P.AGENCIES_EDIT),
+  async (req, res, next) => {
+    try {
+      const { archiveCustomerTenant } = require('../services/customerTenantArchive.service');
+      const mcClient = getMotherCompanyClient() || await new AgencyService(getConn())._userScopedClient();
+      if (!mcClient) throw new AppError('Supabase client unavailable', 'SUPABASE_CLIENT_UNAVAILABLE', 503);
+      const result = await archiveCustomerTenant({
+        supabase: mcClient,
+        db: getConn(),
+        tenantId: req.params.id,
+        providerCompanyId: req.user.companyId,
+        actorId: req.user.supabaseUserId || req.user.userId,
+      });
+      res.json(successResponse(result));
+    } catch (err) { next(err); }
+  });
+
+router.patch('/customer-tenants/:id/unarchive',
+  requireMotherCompany(P.AGENCIES_EDIT),
+  async (req, res, next) => {
+    try {
+      const { unarchiveCustomerTenant } = require('../services/customerTenantArchive.service');
+      const mcClient = getMotherCompanyClient() || await new AgencyService(getConn())._userScopedClient();
+      if (!mcClient) throw new AppError('Supabase client unavailable', 'SUPABASE_CLIENT_UNAVAILABLE', 503);
+      const result = await unarchiveCustomerTenant({
+        supabase: mcClient,
+        db: getConn(),
+        tenantId: req.params.id,
+        providerCompanyId: req.user.companyId,
+        actorId: req.user.supabaseUserId || req.user.userId,
+      });
+      res.json(successResponse(result));
     } catch (err) { next(err); }
   });
 
