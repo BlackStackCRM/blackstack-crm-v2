@@ -17,6 +17,18 @@ const { AppError, AuthorizationError, AuthenticationError } = require('../utils/
 const { getUserAccessToken } = require('../auth/userTokenProvider');
 const provision = require('../services/agency-admin-provision');
 
+/** User-scoped Supabase client (caller's JWT) — used for the Phase 1G audit
+ *  write so actor identity and aae_app_insert RLS derive from auth.uid(). */
+async function getAuthedSupabaseClient() {
+  const { getSupabaseUrl, getAnonKey, supabaseCreateClient } = require('../config/supabase');
+  const token = await getUserAccessToken();
+  if (!token) return null;
+  return supabaseCreateClient(getSupabaseUrl(), getAnonKey(), {
+    global: { headers: { Authorization: `Bearer ${token}` } },
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
 const router = express.Router();
 
 // Permission constants
@@ -165,6 +177,32 @@ router.post('/customer-tenants',
         username: email.split('@')[0],
         customerName: name,
       });
+
+      // Phase 1G: ONE audit entry for the COMPLETED provisioning. The caller's
+      // own verified agency is the owning agency (see the parentAgencyId
+      // resolution above), so aae_app_insert's visible_agency_ids() check
+      // authorizes the insert under the caller's JWT.
+      const { auditCustomerTenant } = require('../services/customerTenantAudit.service');
+      const auditClient = await getAuthedSupabaseClient();
+      const auditRes = await auditCustomerTenant({
+        supabase: auditClient,
+        action: 'CUSTOMER_TENANT_CREATED',
+        ownerAgencyId: parentAgencyId,
+        actor: req.user,
+        entityId: (provisionResult.account && provisionResult.account.id) || (provisionResult.user && provisionResult.user.id),
+        newValues: {
+          email: provisionResult.user && provisionResult.user.email,
+          name: name || full_name || email.split('@')[0],
+          parent_type: req.user.hierarchyRole === 'agency' ? 'distribution_agency' : 'sub_agency',
+          agency_id: parentAgencyId,
+          provider_company_id: req.user.companyId,
+          created: Boolean(provisionResult.created),
+        },
+        req,
+      });
+      if (!auditRes.ok && !auditRes.skipped) {
+        console.warn('[audit] customer-tenant creation succeeded but audit write failed:', { parentAgencyId, error: auditRes.error && auditRes.error.message });
+      }
 
       res.status(201).json(successResponse({
         customer: {

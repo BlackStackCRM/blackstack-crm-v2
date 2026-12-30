@@ -140,23 +140,6 @@ function statusHistoryToCloud(h) {
   };
 }
 
-/** Map local audit_logs -> Supabase agency_audit_entries. */
-function auditToCloud(a, db) {
-  return {
-    id: localIdToCloudUuid(a.id),
-    agency_id: agencyUuidForCompany(db, a.company_id),
-    actor_id: a.user_id,
-    action: a.action,
-    entity: a.entity_type,
-    entity_id: a.entity_id,
-    old_values: a.old_values_json,
-    new_values: a.new_values_json,
-    ip_address: a.ip_address,
-    user_agent: a.user_agent,
-    created_at: trimDate(a.created_at),
-  };
-}
-
 // ── upsert helpers (idempotent per table) ────────────────────────────────
 
 async function upsertAgencyRow(w, agency, db) {
@@ -177,13 +160,6 @@ async function upsertStatusHistoryRow(w, h, db) {
   const payload = statusHistoryToCloud(h);
   if (!payload.agency_id) return { ok: false, error: 'missing agency_id' };
   const { error } = await w.from('agency_status_history').upsert([payload], { onConflict: 'id' });
-  return { ok: !error, error: error ? (error.message || JSON.stringify(error)) : null };
-}
-
-async function upsertAuditEntriesRow(w, a, db) {
-  const payload = auditToCloud(a, db);
-  if (!payload.agency_id) return { ok: false, error: 'missing agency_id' };
-  const { error } = await w.from('agency_audit_entries').upsert([payload], { onConflict: 'id' });
   return { ok: !error, error: error ? (error.message || JSON.stringify(error)) : null };
 }
 
@@ -272,16 +248,14 @@ async function retryPending(db, options = {}) {
       const w = resolvedGetClient();
       const ok = [];
       // Query related rows for each table separately — do NOT pass the agency
-      // row to the admin/history/audit upsert functions. Each expects its own
-      // record type (see agAdminToCloud, statusHistoryToCloud, auditToCloud).
+      // row to the admin/history upsert functions. Each expects its own
+      // record type (see agAdminToCloud, statusHistoryToCloud).
       const admins = db.prepare('SELECT * FROM agency_administrators WHERE agency_id = ?').all(agency.id);
       const histories = db.prepare('SELECT * FROM agency_status_history WHERE agency_id = ?').all(agency.id);
-      const audits = db.prepare('SELECT * FROM audit_logs WHERE company_id = ?').all(agency.company_id);
       for (const [table, fn, records] of [
         ['agencies', upsertAgencyRow, [agency]],
         ['agency_administrators', upsertAgAdminRow, admins],
         ['agency_status_history', upsertStatusHistoryRow, histories],
-        ['agency_audit_entries', upsertAuditEntriesRow, audits],
       ]) {
         for (const rec of records) {
           if (!rec) continue;
@@ -344,7 +318,6 @@ module.exports = {
   agencyToCloud,
   agAdminToCloud,
   statusHistoryToCloud,
-  auditToCloud,
   localIdToCloudUuid,
   agencyUuidForCompany,
   supabaseAgencyIdForUser,

@@ -30,8 +30,8 @@ window.PageModules.subscriptions = {
         catch (err) { Toast.error(err.message || 'Could not update plan.'); }
       }));
       document.getElementById('plan-form').addEventListener('submit', async (event) => {
-        event.preventDefault(); const form = new FormData(event.currentTarget);
-        try { await API.post('/subscriptions/plans', { name: form.get('name'), accountType: form.get('accountType'), price: Number(form.get('price')), durationValue: Number(form.get('durationValue')), durationUnit: form.get('durationUnit'), description: form.get('description'), autoRenew: form.has('autoRenew') }); Toast.success('Plan created.'); await this.init(); }
+        event.preventDefault(); const form = new FormData(event.currentTarget); const body = { name: form.get('name'), accountType: form.get('accountType'), price: Number(form.get('price')), durationValue: Number(form.get('durationValue')), durationUnit: form.get('durationUnit'), description: form.get('description'), autoRenew: form.has('autoRenew') };
+        try { await API.post('/subscriptions/plans', body); Toast.success('Plan created.'); await this.init(); }
         catch (err) { Toast.error(err.message || 'Could not create plan.'); }
       });
       document.getElementById('assign-form').addEventListener('submit', async (event) => {
@@ -61,10 +61,20 @@ window.PageModules.subscriptions = {
         if (action === 'renew') return this.openRenewModal(id, { esc, subscriptionUrl });
         if (action === 'status') return this.openStatusModal(id, button.dataset.status, { subscriptionUrl });
       }));
+
+      // Register Supabase change handler so subscription data refreshes
+      // automatically when subscriptions change on the server.
+      this._subSyncHandler = () => this.init();
+      window.SyncClient.register('subscriptions', this._subSyncHandler);
     } catch (err) {
       el.innerHTML = `<div class="rounded-lg border border-error p-4 text-error">${esc(err.message || 'Unable to load subscription controls.')}</div>`;
     }
-    return () => {};
+    return () => {
+      // Unregister sync handler on page unload.
+      if (this._subSyncHandler) {
+        window.SyncClient.unregister('subscriptions', this._subSyncHandler);
+      }
+    };
   },
 
   async openDetails(id, helpers) {

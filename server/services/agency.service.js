@@ -24,7 +24,7 @@
 const { ValidationError, NotFoundError, AppError } = require('../utils/errors');
 const { generateId } = require('../utils/generateId');
 const { PasswordService } = require('../auth/password');
-const { forwardAgencyToCloud } = require('../services/supabase.service');
+const { localIdToCloudUuid } = require('../services/supabase.service');
 
 /** Valid agency states (mirrors the CHECK constraint in migration 085). */
 const AGENCY_STATUS = Object.freeze({
@@ -247,13 +247,17 @@ class AgencyService {
   // ── audit ──────────────────────────────────────────────────────────────────
 
   /**
-   * Audit entry. Never records passwords, hashes or tokens — callers pass
-   * already-sanitised values only, and this method strips a few known-sensitive
-   * keys defensively so a future caller cannot leak them by accident.
+   * Write an audit entry to public.agency_audit_entries (Supabase, RLS-protected)
+   * via the caller's authenticated user-scoped client. Never fails closed: a
+   * cloud write failure is logged and the business operation continues.
+   *
+   * Returns { ok: boolean, error?: Error | null } so callers can observe
+   * audit success/failure without the business operation being coupled to it.
+   *
+   * `agencyId` (local id or cloud UUID) resolves to the `agency_id` FK. `actorId`
+   * should be the canonical Supabase Auth user id (actor.supabaseUserId || actor.id).
    */
-  audit({ actorId, companyId, action, entityType, entityId, oldValues, newValues, req }) {
-    // `companyId` here is the SCOPE the audit row belongs to (the Mother Company),
-    // which is why it is named differently from an agency's own company_id.
+  async audit({ actorId, agencyId, action, entity, entityId, oldValues, newValues, req }) {
     const SENSITIVE = ['password', 'password_hash', 'token', 'secret', 'key', 'pin'];
     const scrub = (obj) => {
       if (!obj) return null;
@@ -265,24 +269,58 @@ class AgencyService {
       return Object.keys(out).length ? JSON.stringify(out) : null;
     };
 
-    this.db.run(
-      `INSERT INTO audit_logs (id, company_id, user_id, action, entity_type, entity_id,
-                               old_values_json, new_values_json, ip_address, user_agent, session_id)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-      [
-        generateId('aud'),
-        companyId || 'default',
-        actorId || null,
-        action,
-        entityType,
-        entityId,
-        scrub(oldValues),
-        scrub(newValues),
-        req ? req.ip || null : null,
-        req ? String(req.headers['user-agent'] || '').slice(0, 250) : null,
-        req && req.user ? req.user.sessionId || null : null,
-      ],
-    );
+    const cloudAgencyId = this._resolveCloudAgencyId(agencyId);
+    if (!cloudAgencyId) {
+      console.warn('[audit] skipping agency_audit_entries write: no resolvable agency_id', { action, entity, entityId });
+      return { ok: false, error: new Error('no resolvable agency_id') };
+    }
+
+    const client = await this._userScopedClient();
+    if (!client) {
+      console.warn('[audit] skipping agency_audit_entries write: no authenticated Supabase client', { action, entity, entityId });
+      return { ok: false, error: new Error('no authenticated Supabase client') };
+    }
+
+    try {
+      const { error } = await client
+        .from('agency_audit_entries')
+        .insert([{
+          agency_id: cloudAgencyId,
+          actor_id: actorId || null,
+          action,
+          entity,
+          entity_id: entityId,
+          old_values: scrub(oldValues),
+          new_values: scrub(newValues),
+          ip_address: req ? req.ip || null : null,
+          user_agent: req ? String(req.headers['user-agent'] || '').slice(0, 250) : null,
+          session_id: req && req.user ? req.user.sessionId || null : null,
+        }]);
+      if (error) {
+        const err = new Error(error.message || JSON.stringify(error));
+        console.error('[audit] agency_audit_entries insert failed:', {
+          action, entity, entityId, agency_id: cloudAgencyId,
+          error: err.message,
+        });
+        return { ok: false, error: err };
+      }
+      return { ok: true, error: null };
+    } catch (err) {
+      const e = err instanceof Error ? err : new Error(String(err));
+      console.error('[audit] agency_audit_entries insert threw:', {
+        action, entity, entityId, agency_id: cloudAgencyId,
+        error: e.message,
+      });
+      return { ok: false, error: e };
+    }
+  }
+
+  /** Resolve a local agency id or cloud UUID to the cloud agency UUID (agencies.id FK). */
+  _resolveCloudAgencyId(agencyId) {
+    if (!agencyId) return null;
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (uuidRe.test(String(agencyId))) return agencyId;
+    return localIdToCloudUuid(agencyId);
   }
 
   recordStatusChange(agencyId, fromStatus, toStatus, reason, actorId) {
@@ -802,84 +840,17 @@ class AgencyService {
 
   // ── writes ─────────────────────────────────────────────────────────────────
 
-  /**
-   * Create an agency inside a transaction.
-   *
-   * On duplicate agency code the caller gets a clear validation error rather
-   * than a raw SQLITE_CONSTRAINT message.
-   */
-  createAgency({ payload, actor, providerCompanyId, req }) {
-    const clean = AgencyService.validateAgencyInput(payload);
-    const code = payload.agency_code ? AgencyService.validateAgencyCode(payload.agency_code) : null;
-
-    if (code && this.findByCode(code)) {
-      throw new ValidationError('Agency validation failed.', {
-        agency_code: `Agency code "${code}" is already in use.`,
-      });
-    }
-
-    const agency = this.db.transaction(() => {
-      const agencyId = generateId('agy');
-
-      // The agency gets its own company row, so its users are ordinary users of
-      // that company and every existing tenant-scoped query stays correct.
-      const agencyCompanyId = `company_${agencyId}`;
-      this.db.run(
-        'INSERT INTO companies (id, name, status) VALUES (?,?,?)',
-        [agencyCompanyId, clean.name, 'ACTIVE'],
-      );
-
-      const finalCode = code || `AGY-${agencyId.slice(-8).toUpperCase()}`;
-      this.db.run(
-        `INSERT INTO agencies (id, company_id, provider_company_id, agency_code, name, legal_name,
-                              contact_name, contact_email, contact_phone, address, city, state,
-                              country, pincode, status, is_active, created_by)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        [
-          agencyId, agencyCompanyId, providerCompanyId, finalCode, clean.name, clean.legal_name, clean.contact_name,
-          clean.contact_email, clean.contact_phone, clean.address, clean.city, clean.state,
-          clean.country, clean.pincode, AGENCY_STATUS.PENDING, 0, actor ? actor.id : null,
-        ],
-      );
-
-      this.recordStatusChange(agencyId, null, AGENCY_STATUS.PENDING, 'Agency created', actor ? actor.id : null);
-
-      // Issue 1 fix: seed a 14-day trial subscription so a newly created
-      // agency is not immediately 403'd by checkSubscriptionStatus on its
-      // first login. Without this the dashboard (and therefore the wallet /
-      // recharge screen the operator needs to actually pay) never loads.
-      // Seed trial subscription via Supabase (fire-and-forget, non-fatal for legacy path)
-      this._seedTrialSubscription(agencyCompanyId, 'agency', actor ? actor.id : null).catch((e) => {
-        console.warn('[agency] trial subscription seed failed:', e.message);
-      });
-
-      this.audit({
-        actorId: actor ? actor.id : null,
-        companyId: providerCompanyId,
-        action: 'AGENCY_CREATED',
-        entityType: 'AGENCY',
-        entityId: agencyId,
-        newValues: { agency_code: finalCode, name: clean.name, status: AGENCY_STATUS.PENDING },
-        req,
-      });
-
-      return this.findById(agencyId);
-    })();
-
-    // Best-effort cloud sync after local commit. A Supabase failure must not
-    // undo the local creation; the retry worker will retry later.
-    try {
-      forwardAgencyToCloud(this.db, agency, actor);
-    } catch (syncErr) {
-      console.warn('[cloud-sync] agency creation sync failed, local creation succeeded:', syncErr.message);
-    }
-
-    return agency;
-  }
+  // PHASE 1G LEGACY REMOVAL: createAgency() (SQLite-first agency creation) has
+  // been deleted. It was UNREACHABLE — every live route calls
+  // createAgencySupabaseFirst() (server/routes/motherCompany.js) — and it
+  // referenced forwardAgencyToCloud(), which Phase 1C already removed from
+  // supabase.service.js (any call would have thrown TypeError ... is not a
+  // function). The Supabase-authoritative creation path is
+  // createAgencySupabaseFirst(); the local mirror is built inside it.
 
   /**
    * Create an agency in Supabase FIRST (authoritative), then create local mirror.
-   * This is the Supabase-authoritative replacement for createAgency().
+   * This is the Supabase-authoritative agency creation path.
    * If Supabase creation fails, the error is propagated — no local record is created.
    */
   async createAgencySupabaseFirst({ payload, actor, providerCompanyId, req, client } = {}) {
@@ -989,18 +960,23 @@ class AgencyService {
         console.warn('[agency] trial subscription seed failed:', e.message);
       });
 
-      this.audit({
-        actorId: actor ? actor.id : null,
-        companyId: providerCompanyId,
-        action: 'AGENCY_CREATED',
-        entityType: 'AGENCY',
-        entityId: agencyId,
-        newValues: { agency_code: finalCode, name: clean.name, status: AGENCY_STATUS.PENDING },
-        req,
-      });
-
       return this.findById(agencyId);
     })();
+
+    // Audit write happens outside the synchronous SQLite transaction so its
+    // completion can be awaited without blocking or failing the transaction.
+    const auditResult = await this.audit({
+      actorId: actor ? (actor.supabaseUserId || actor.id) : null,
+      agencyId: agencyId,
+      action: 'AGENCY_CREATED',
+      entity: 'AGENCY',
+      entityId: agencyId,
+      newValues: { agency_code: finalCode, name: clean.name, status: AGENCY_STATUS.PENDING },
+      req,
+    });
+    if (!auditResult.ok) {
+      console.warn('[audit] createAgencySupabaseFirst business op succeeded but audit write failed:', { agencyId, error: auditResult.error?.message });
+    }
 
     return localAgency;
   }
@@ -1170,26 +1146,27 @@ class AgencyService {
       this._seedTrialSubscription(subAgencyCompanyId, 'sub_agency', actor ? actor.id : null).catch((e) => {
         console.warn('[sub-agency] trial subscription seed failed:', e.message);
       });
-      this.audit({
-        actorId: actor ? actor.id : null,
-        companyId: providerCompanyId,
-        action: 'SUBAGENCY_CREATED',
-        entityType: 'AGENCY',
-        entityId: subAgencyId,
-        newValues: { agency_code: subAgencyCode, name, parent_id: parentId, status: AGENCY_STATUS.PENDING },
-        req,
-      });
       return this.findById(subAgencyId);
     })();
+
+    // Audit write happens outside the synchronous SQLite transaction so its
+    // completion can be awaited without blocking or failing the transaction.
+    const auditResult = await this.audit({
+      actorId: actor ? (actor.supabaseUserId || actor.id) : null,
+      agencyId: subAgencyId,
+      action: 'SUBAGENCY_CREATED',
+      entity: 'AGENCY',
+      entityId: subAgencyId,
+      newValues: { agency_code: subAgencyCode, name, parent_id: parentId, status: AGENCY_STATUS.PENDING },
+      req,
+    });
+    if (!auditResult.ok) {
+      console.warn('[audit] createSubAgencySupabaseFirst business op succeeded but audit write failed:', { agencyId: subAgencyId, error: auditResult.error?.message });
+    }
 
     return localSubAgency;
   }
 
-  /**
-   * Create a customer/tenant under an agency in Supabase FIRST, then create
-   * local mirror. The customer is a company row + customer_tenant_agencies
-   * mapping row.
-   */
   /**
    * Create a customer/tenant in Supabase FIRST, then create local mirror.
    * Supports three parent types:
@@ -1411,15 +1388,6 @@ class AgencyService {
             [customerCompanyId, row.agency_id || null, row.provider_company_id, row.assigned_by, row.assigned_at],
           );
         }
-        this.audit({
-          actorId: actor ? actor.id : null,
-          companyId: providerCompanyId,
-          action: 'CUSTOMER_TENANT_CREATED',
-          entityType: 'CUSTOMER_TENANT',
-          entityId: customerCompanyId,
-          newValues: { name, agency_id: cloudAgencyId, distribution_agency_id: distributionAgencyId, parent_type: parentType, provider_company_id: effectiveProviderCompanyId },
-          req,
-        });
         return {
           id: customerCompanyId,
           name,
@@ -1431,6 +1399,21 @@ class AgencyService {
           created_at: now,
         };
       })();
+
+      // Audit write happens outside the synchronous SQLite transaction so its
+      // completion can be awaited without blocking or failing the transaction.
+      const auditResult = await this.audit({
+        actorId: actor ? (actor.supabaseUserId || actor.id) : null,
+        agencyId: cloudAgencyId,
+        action: 'CUSTOMER_TENANT_CREATED',
+        entity: 'CUSTOMER_TENANT',
+        entityId: customerCompanyId,
+        newValues: { name, agency_id: cloudAgencyId, distribution_agency_id: distributionAgencyId, parent_type: parentType, provider_company_id: effectiveProviderCompanyId },
+        req,
+      });
+      if (!auditResult.ok) {
+        console.warn('[audit] createCustomerTenantSupabaseFirst business op succeeded but audit write failed:', { agencyId: cloudAgencyId, error: auditResult.error?.message });
+      }
     } catch (localErr) {
       // Rollback Supabase records on local failure
       try {
@@ -1504,11 +1487,11 @@ class AgencyService {
       if (localByCode) localId = localByCode.id;
     }
 
-    const localAgency = this.updateAgency(localId, { payload, actor, providerCompanyId, req });
+    const localAgency = await this.updateAgency(localId, { payload, actor, providerCompanyId, req });
     return localAgency;
   }
 
-  updateAgency(id, { payload, actor, providerCompanyId, req }) {
+  async updateAgency(id, { payload, actor, providerCompanyId, req }) {
     const agency = this.getForCompany(id, providerCompanyId);
     const clean = AgencyService.validateAgencyInput({ ...agency, ...payload });
 
@@ -1524,11 +1507,11 @@ class AgencyService {
       [...Object.values(updates), id],
     );
 
-    this.audit({
-      actorId: actor ? actor.id : null,
-      companyId: providerCompanyId,
+    await this.audit({
+      actorId: actor ? (actor.supabaseUserId || actor.id) : null,
+      agencyId: id,
       action: 'AGENCY_UPDATED',
-      entityType: 'AGENCY',
+      entity: 'AGENCY',
       entityId: id,
       oldValues: Object.fromEntries(Object.keys(updates).map((f) => [f, agency[f]])),
       newValues: updates,
@@ -1567,7 +1550,7 @@ class AgencyService {
       throw new ValidationError('A reason is required to suspend an agency.');
     }
 
-    return this.db.transaction(() => {
+    const updated = this.db.transaction(() => {
       const isActive = status === AGENCY_STATUS.ACTIVE ? 1 : 0;
       this.db.run(
         `UPDATE agencies
@@ -1581,22 +1564,29 @@ class AgencyService {
       );
 
       this.recordStatusChange(id, agency.status, status, reason, actor ? actor.id : null);
-      this.audit({
-        actorId: actor ? actor.id : null,
-        companyId: providerCompanyId,
-        action: `AGENCY_${status}`,
-        entityType: 'AGENCY',
-        entityId: id,
-        oldValues: { status: agency.status, is_active: agency.is_active },
-        newValues: { status, is_active: isActive, reason: reason || null },
-        req,
-      });
-      const updated = this.findById(id);
-      try { this._syncAgencyToCloud(this.db, updated, actor); } catch (e) {
-        console.warn('[SYNC] changeStatus sync failed:', e.message);
-      }
-      return updated;
+      // PHASE 1G: _syncAgencyToCloud removed (dead — forwarded to a function
+      // deleted in Phase 1C). Cloud status writes are handled by
+      // changeStatusSupabaseFirst(); this local-mirror path no longer syncs.
+      return this.findById(id);
     })();
+
+    // Audit write happens outside the synchronous SQLite transaction so its
+    // completion can be awaited without blocking or failing the transaction.
+    const auditResult = await this.audit({
+      actorId: actor ? (actor.supabaseUserId || actor.id) : null,
+      agencyId: id,
+      action: `AGENCY_${status}`,
+      entity: 'AGENCY',
+      entityId: id,
+      oldValues: { status: agency.status, is_active: agency.is_active },
+      newValues: { status, is_active: status === AGENCY_STATUS.ACTIVE ? 1 : 0, reason: reason || null },
+      req,
+    });
+    if (!auditResult.ok) {
+      console.warn('[audit] changeStatus business op succeeded but audit write failed:', { agencyId: id, error: auditResult.error?.message });
+    }
+
+    return updated;
   }
 
   /**
@@ -1712,16 +1702,11 @@ class AgencyService {
     return data && data[0] ? data[0] : null;
   }
 
-  _syncAgencyToCloud(db, agency, actor) {
-    if (!agency || !db) return;
-    try {
-      const { forwardAgencyToCloud } = require('../services/supabase.service');
-      console.log('[SYNC] _syncAgencyToCloud called for agency:', agency.id);
-      forwardAgencyToCloud(db, agency, actor || {});
-    } catch (e) {
-      console.error('[SYNC] _syncAgencyToCloud threw:', e instanceof Error ? e.message : String(e));
-    }
-  }
+  // PHASE 1G LEGACY REMOVAL: _syncAgencyToCloud() has been deleted. Its only
+  // callers were the removed createAgency() and changeStatus()' local-mirror
+  // branch, and it delegated to forwardAgencyToCloud(), which Phase 1C
+  // removed — any invocation would have thrown "forwardAgencyToCloud is not
+  // a function". Supabase-first flows write the cloud rows directly.
 
   async _ensureLocalAgencyStub(cloud, providerCompanyId) {
     const companyId = cloud.company_id || `company_${cloud.id}`;
@@ -1811,27 +1796,10 @@ class AgencyService {
     // on busy_timeout. Hashing first keeps the transaction synchronous.
     const passwordHash = await PasswordService.hash(password);
 
-    return this.db.transaction(() => {
+      let userId;
+      const adminRow = this.db.transaction(() => {
       // Reuse an existing AGENCY_ADMIN role if THIS COMPANY has one, otherwise
       // create a scoped role carrying only that agency's CRM permissions.
-      // (Moved ABOVE the user handling: the previous edit placed the
-      // user_roles INSERT before this block's `let role` declaration, which
-      // threw "Cannot access 'role' before initialization" at runtime.)
-      //
-      // The role CODE must be unique per company, and roles.code is declared
-      // globally UNIQUE (not (company_id, code)). Inserting a literal
-      // 'AGENCY_ADMIN' therefore succeeded for the FIRST agency and then raised
-      // `UNIQUE constraint failed: roles.code` for every agency created after it —
-      // which the API surfaced as a confusing 409. In production that means
-      // "cannot assign an administrator" for all but the first agency.
-      //
-      // Widening roles.code to (company_id, code) would be the tidier fix but it
-      // alters an existing table used by every other module, which is out of scope
-      // for this phase. Instead the code is suffixed with the agency id, which makes
-      // it unique, keeps the role scoped to the agency's own company, and leaves the
-      // human-facing name as "Agency Administrator".
-      // agency_code is validated as [A-Z0-9_-]{2,32}, so it is already safe as a
-      // suffix: no quotes, no whitespace, no SQL metacharacters.
       const scopedCode = `AGENCY_ADMIN_${agency.agency_code}`;
       let role = this.db.get(
         'SELECT id FROM roles WHERE company_id = ? AND code = ?',
@@ -1847,9 +1815,6 @@ class AgencyService {
         );
         role = { id: roleId, code: scopedCode };
 
-        // Least privilege: an agency administrator gets agency-level CRM
-        // permissions and explicitly NOT the Mother Company codes, and not the
-        // agency-management codes that would let them touch other agencies.
         const grants = [
           'contacts.view', 'contacts.create', 'contacts.edit',
           'organizations.view',
@@ -1867,30 +1832,10 @@ class AgencyService {
         }
       }
 
-      // FIX (reassign-after-revoke): a previously revoked administrator leaves
-      // a users row behind (audit-trail design: revoke deactivates, never
-      // deletes). Re-assigning the same email then hit the UNIQUE email
-      // constraint and surfaced "A user with that email address already
-      // exists." even though the operator had clearly removed the admin.
-      // Reactivate-and-reuse instead: same row, new password, back to ACTIVE,
-      // re-linked to the agency. A genuinely DIFFERENT email still inserts
-      // fresh; an ACTIVE user with the same email remains a real conflict.
-      // FIX (MC-assign flow, task 1c/d): handle an existing ACTIVE user with
-      // this email instead of failing outright. Cases:
-      //   * INACTIVE user  → reactivate (revoked admin coming back).
-      //   * ACTIVE + already admin of THIS agency → friendly 400.
-      //   * ACTIVE + admin of a DIFFERENT agency → 409 conflict (clear and
-      //     actionable; multi-agency admin roles are not supported yet).
-      //   * ACTIVE + no admin link (plain CRM user, e.g. a customer contact)
-      //     → LINK them: grant the AGENCY_ADMIN role, insert the
-      //     agency_administrators row, mark for password reset. The operator
-      //     explicitly chose this email, so linking is the intended action;
-      //     the one-time password still forces a credential set.
       const existing = this.db.get(
         'SELECT id, status, company_id, role FROM users WHERE lower(trim(email)) = lower(?)',
         [mail],
       );
-      let userId;
       if (existing && existing.status === 'INACTIVE') {
         userId = existing.id;
         this.db.run(
@@ -1918,11 +1863,6 @@ class AgencyService {
           conflict.status = 409;
           throw conflict;
         }
-        // LINK an existing ACTIVE user (no admin link anywhere): grant the
-        // agency's admin role, reset credentials to the one-time password,
-        // and mark must_change_password so they set their own on first login.
-        // hierarchy_role is the authority column for access decisions
-        // (resolveCaller reads it); users.role is kept in sync for consistency.
         userId = existing.id;
         this.db.run(
           `UPDATE users SET status='ACTIVE', password_hash=?, full_name=?, company_id=?,
@@ -1940,7 +1880,6 @@ class AgencyService {
             agency.company_id,
             username ? String(username).trim() : null,
             mail,
-            // Hashed above; the plaintext is never stored, logged or audited.
             passwordHash,
             String(fullName).trim(),
             'USER',
@@ -1951,14 +1890,6 @@ class AgencyService {
       }
       this.db.run('INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?,?)', [userId, role.id]);
 
-      // FIX (reactivate path): agency_administrators has UNIQUE(user_id) —
-      // a revoked (REVOKED) link row still occupies the user's slot, so a
-      // fresh INSERT violates it. When a REVOKED link exists for this user,
-      // revive THAT row (back to ACTIVE, cleared revocation, refreshed
-      // assignment metadata) instead of inserting a duplicate. A genuinely
-      // new user takes the INSERT path. A user linked to a DIFFERENT agency
-      // was already rejected above (409), so this branch is unreachable for
-      // them.
       const existingLink = this.db.get(
         'SELECT id, agency_id, status FROM agency_administrators WHERE user_id = ?',
         [userId],
@@ -1992,23 +1923,31 @@ class AgencyService {
         );
       }
 
-      this.audit({
-        actorId: actor ? actor.id : null,
-        companyId: providerCompanyId,
-        action: 'AGENCY_ADMIN_ASSIGNED',
-        entityType: 'AGENCY',
-        entityId: agencyId,
-        // Note: no password or hash is passed to audit(), which also scrubs.
-        newValues: { user_id: userId, email: mail, role_code: 'AGENCY_ADMIN' },
-        req,
-      });
-
-      return this.db.get(
+      const row = this.db.get(
         `SELECT a.id, a.user_id, a.role_code, a.status, a.assigned_at, u.full_name, u.email
          FROM agency_administrators a JOIN users u ON u.id = a.user_id WHERE a.id = ?`,
         [linkId],
       );
+      return row;
     })();
+
+    // Audit write happens outside the synchronous SQLite transaction so its
+    // completion can be awaited without blocking or failing the transaction.
+    const auditResult = await this.audit({
+      actorId: actor ? (actor.supabaseUserId || actor.id) : null,
+      agencyId: agencyId,
+      action: 'AGENCY_ADMIN_ASSIGNED',
+      entity: 'AGENCY',
+      entityId: agencyId,
+      // Note: no password or hash is passed to audit(), which also scrubs.
+      newValues: { user_id: userId, email: mail, role_code: 'AGENCY_ADMIN' },
+      req,
+    });
+    if (!auditResult.ok) {
+      console.warn('[audit] assignAdministrator business op succeeded but audit write failed:', { agencyId, error: auditResult.error?.message });
+    }
+
+    return adminRow;
   }
 
   revokeAdministrator(agencyId, { adminId, actor, providerCompanyId, req }) {
@@ -2032,17 +1971,24 @@ class AgencyService {
       // would leave a working account behind.
       this.db.run("UPDATE users SET status='INACTIVE', updated_at=CURRENT_TIMESTAMP WHERE id = ?",
         [link.user_id]);
-      this.audit({
-        actorId: actor ? actor.id : null,
-        companyId: providerCompanyId,
-        action: 'AGENCY_ADMIN_REVOKED',
-        entityType: 'AGENCY',
-        entityId: agencyId,
-        oldValues: { user_id: link.user_id, status: 'ACTIVE' },
-        newValues: { status: 'REVOKED' },
-        req,
-      });
     })();
+
+    // Audit write happens outside the synchronous SQLite transaction. revokeAdministrator
+    // is synchronous (not async) and is called from routes that do not await it,
+    // so fire the audit without awaiting — the audit method catches its own errors.
+    this.audit({
+      actorId: actor ? (actor.supabaseUserId || actor.id) : null,
+      agencyId: agencyId,
+      action: 'AGENCY_ADMIN_REVOKED',
+      entity: 'AGENCY',
+      entityId: agencyId,
+      oldValues: { user_id: link.user_id, status: 'ACTIVE' },
+      newValues: { status: 'REVOKED' },
+      req,
+    }).catch((err) => {
+      console.warn('[audit] revokeAdministrator business op succeeded but audit write threw:', { agencyId, error: err?.message });
+    });
+
     return this.db.get('SELECT * FROM agency_administrators WHERE id = ?', [adminId]);
   }
 

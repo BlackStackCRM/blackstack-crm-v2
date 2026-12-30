@@ -623,10 +623,12 @@ describe('P4.8 offline — agencies archive / unarchive RLS (114)', () => {
 
     it('listFromSupabase rebuilds q without archived_at filter on column-not-found', () => {
       const svcSrc = read('server/services/agency.service.js');
-      // countQ is rebuilt without archived_at filter
-      expect(svcSrc).toMatch(/Rebuild the data query without the archived filter as well/);
-      // q is rebuilt with the full column select (not just count)
-      expect(svcSrc).toMatch(/select\('id, parent_agency_id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at'/);
+      // MASTER MISSION UPDATE: the select column list no longer contains
+      // parent_agency_id (that column does not exist in production; hierarchy
+      // comes from agency_parent_relationships). Pin the current base select
+      // and the retry marker instead of the retired column list.
+      expect(svcSrc).toMatch(/const baseSelect = 'id, agency_code, name, legal_name, contact_name, contact_email, contact_phone, city, state, country, status, is_active, activated_at, suspended_at, created_at, updated_at'/);
+      expect(svcSrc).toMatch(/q = buildBaseQuery\(\);.*retry without the archived_at filter/);
       // Both retries recognize PostgreSQL undefined-column and PostgREST
       // schema-cache missing-column variants for archived_at.
       expect(svcSrc).toMatch(/function isMissingArchivedAtColumn\(error\)/);

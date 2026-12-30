@@ -93,12 +93,27 @@ window.PageModules.dashboard = {
     this.bindHierarchySection();
     this.load();
 
+    // Register Supabase change handlers so dashboard data refreshes automatically
+    // when agencies, admins, status history, customer tenants, subscriptions or
+    // profiles change on the server (without a full-page reload).
+    const syncTables = ['agencies', 'agency_administrators', 'agency_status_history',
+      'customer_tenant_agencies', 'subscriptions', 'profiles'];
+    this._syncHandlers = {};
+    for (const table of syncTables) {
+      this._syncHandlers[table] = () => this.load(true);
+      window.SyncClient.register(table, this._syncHandlers[table]);
+    }
+
     this.intervalId = setInterval(() => this.load(true), 60000);
 
     return () => {
       if (this.intervalId) clearInterval(this.intervalId);
       if (this.revenueChart) { this.revenueChart.destroy(); this.revenueChart = null; }
       if (this.pipelineChart) { this.pipelineChart.destroy(); this.pipelineChart = null; }
+      // Unregister sync handlers on page unload.
+      for (const table of syncTables) {
+        window.SyncClient.unregister(table, this._syncHandlers[table]);
+      }
     };
   },
 

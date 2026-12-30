@@ -147,6 +147,9 @@ class Topbar {
         }
         const logoutBtn = e.target.closest('#logout-btn');
         if (logoutBtn) {
+          // Stop sync polling before redirecting to login so no stale polls
+          // fire against a cleared session.
+          try { if (window.SyncClient) window.SyncClient.stop(); } catch { /* ignore */ }
           AuthAPI.logout().then(() => {
             window.location.href = '/login.html';
           });

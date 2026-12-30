@@ -4,6 +4,24 @@ const crypto = require('crypto');
 
 const MIGRATIONS_DIR = path.join(__dirname, 'migrations');
 
+/**
+ * MASTER MISSION FIX (SQLite runner vs Supabase-only migrations):
+ *
+ * Some migration files in this directory are NOT SQLite migrations at all —
+ * they are Supabase/Postgres DDL (REALTIME publications, RLS policies,
+ * SECURITY DEFINER functions, DO $$ blocks) that belong to the cloud schema.
+ * They live here only for review/versioning. Executing them against the local
+ * SQLite runner fails on its first Postgres-only statement ("DO $$"), which
+ * halts migrate() and broke 7 tests plus fresh-install boot.
+ *
+ * Each such file self-declares with a header marker: "SUPABASE-ONLY MIGRATION
+ * — DO NOT RUN AGAINST SQLITE". When present, the runner records the file in
+ * schema_migrations WITHOUT executing it, so it stays versioned and its
+ * checksum is tracked, but no local DDL is attempted. The real application of
+ * these files happens on Supabase via the operator's SQL workflow.
+ */
+const SUPABASE_ONLY_MARKER = 'SUPABASE-ONLY MIGRATION — DO NOT RUN AGAINST SQLITE';
+
 function getMigrationFiles() {
   const files = fs.readdirSync(MIGRATIONS_DIR)
     .filter(f => f.endsWith('.sql'))
@@ -51,6 +69,13 @@ async function migrate() {
     if (applied.has(version) && applied.get(version) !== sha256) {
       console.warn(`Migration integrity check warning for ${name}. Updating stored checksum from ${applied.get(version)} to ${sha256} (file was modified after initial application).`);
       conn.prepare('UPDATE schema_migrations SET sha256 = ? WHERE version = ?').run(sha256, version);
+      continue;
+    }
+
+    // Supabase-only files: record as applied, never execute against SQLite.
+    if (content.includes(SUPABASE_ONLY_MARKER)) {
+      console.log(`Recording SUPABASE-ONLY migration ${version}: ${name} (not executed against SQLite — applied on Supabase)`);
+      conn.prepare('INSERT OR REPLACE INTO schema_migrations (version, name, sha256) VALUES (?, ?, ?)').run(version, name, sha256);
       continue;
     }
 

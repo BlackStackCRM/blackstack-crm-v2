@@ -329,7 +329,21 @@ function bootstrap() {
   // ── Start the CRM server (existing Express app) ───────────────────────────
   // Desktop default port; server-host performs availability check + documented
   // fallback range and records the final selection (spec §20).
-  const PORT = parseInt(process.env.PORT || '34567', 10);
+  //
+  // MASTER MISSION FIX (packaged app died after "Shared SQLite database"):
+  // The shared runtime .env (provisioned with PORT=3000 for the dev/launcher
+  // workflow) is loaded by loadRuntimeEnvironment() with override:false — so
+  // on a desktop machine without PORT already in the environment, dotenv
+  // seeds process.env.PORT=3000. Line 332 then "respected" 3000 and the CRM
+  // collided with whatever holds 3000 (the dev launcher), the failure threw
+  // inside the promise chain as an unhandled rejection, and the app died
+  // silently after "Shared SQLite database". Desktop builds MUST use the
+  // documented desktop port range (server-host.js falls back on EADDRINUSE),
+  // so the desktop default wins over any .env-seeded PORT here.
+  const DESKTOP_DEFAULT_PORT = 34567;
+  const envPort = parseInt(process.env.PORT || '', 10);
+  const envPortFromSharedEnv = Number.isInteger(envPort) && envPort > 0 && envPort < 10000; // dev/launcher convention (3000)
+  const PORT = (!Number.isInteger(envPort) || envPort <= 0 || envPortFromSharedEnv) ? DESKTOP_DEFAULT_PORT : envPort;
   process.env.PORT = String(PORT);
   let serverProcess = null;
   let server = null;

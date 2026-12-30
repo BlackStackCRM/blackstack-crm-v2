@@ -28,6 +28,27 @@ const ROOT = path.resolve(__dirname, '..');
  * hard-coded — otherwise this script hashes a stale binary in the wrong place.
  */
 function resolveDistDir() {
+  // MASTER MISSION FIX: the output directory moved to electron-builder.json
+  // (currently "dist-1.2.52"); package.json no longer carries a `build` key.
+  // Check electron-builder.json first, then the legacy package.json `build`
+  // key, then the historical default — so the script can never hash a stale
+  // binary left in an outdated directory.
+  for (const cfgFile of ['electron-builder.json', 'electron-builder.yml']) {
+    try {
+      const cfgPath = path.join(ROOT, cfgFile);
+      if (!fs.existsSync(cfgPath)) continue;
+      let cfg = null;
+      if (cfgFile.endsWith('.json')) {
+        cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      } else {
+        // minimal YAML read for the one key we need
+        const m = fs.readFileSync(cfgPath, 'utf8').match(/output:\s*["']?([^\s"']+)["']?/);
+        if (m) return path.join(ROOT, m[1]);
+      }
+      const configured = cfg && cfg.directories && cfg.directories.output;
+      if (configured) return path.join(ROOT, configured);
+    } catch { /* fall through */ }
+  }
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
     const configured = pkg && pkg.build && pkg.build.directories && pkg.build.directories.output;

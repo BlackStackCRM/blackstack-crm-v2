@@ -18,7 +18,8 @@ const { ValidationError, NotFoundError, AuthorizationError, AppError } = require
 const { generateId } = require('../utils/generateId');
 const { getSupabaseClient, getSupabaseUrl, getAnonKey, supabaseCreateClient } = require('../config/supabase');
 const { getUserAccessToken } = require('../auth/userTokenProvider');
-const { forwardAgencyToCloud, localIdToCloudUuid } = require('../services/supabase.service');
+const { localIdToCloudUuid } = require('../services/supabase.service');
+const { ACTIONS, auditCustomerTenant } = require('./customerTenantAudit.service');
 
 function isUuid(str) {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(str));
@@ -78,6 +79,25 @@ const toCamelAgency = (a) => a && {
 class AgencyControlService {
   constructor(db) {
     this.db = db;
+  }
+
+  /** Phase 1G: one shared audit writer for CUSTOMER_TENANT_* actions.
+   *  Uses the caller's authenticated (user-scoped) client — RLS applies.
+   *  Never throws; failures are logged and reported, not fatal. */
+  async _auditCustomerTenant({ action, ownerAgencyId, actor, entityId, oldValues, newValues, req }) {
+    let client = null;
+    try { client = await this._userScopedClient() || null; } catch { client = null; }
+    return auditCustomerTenant({
+      supabase: client,
+      action,
+      ownerAgencyId,
+      actor: actor || null,
+      entityId,
+      oldValues,
+      newValues,
+      req,
+      resolveCloudAgencyId: (id) => localIdToCloudUuid(id),
+    });
   }
 
   /** Resolve a Supabase cloud UUID agency ID to its local SQLite equivalent.
@@ -462,25 +482,16 @@ class AgencyControlService {
       throw err;
     }
 
-    // 2. Cloud sync via the canonical forwarder (FIX audit F2): the rebuilt
-    // version hand-rolled sb.from('companies').upsert().then(→ agencies.insert),
-    // which inserted the LOCAL id into Supabase's UUID PK (fails for agy_* ids)
-    // and skipped cloud_sync_status bookkeeping entirely. forwardAgencyToCloud
-    // handles the company stub, the UUID mapping (localIdToCloudUuid), the
-    // retry-worker sync row, and never blocks the caller.
-    const newAgency = this.db.get('SELECT * FROM agencies WHERE id = ?', [id]);
-    try {
-      forwardAgencyToCloud(this.db, newAgency, user);
-    } catch (syncErr) {
-      console.error('[agency-control] createSubAgency cloud sync failed:', syncErr && syncErr.message ? syncErr.message : String(syncErr));
-    }
+    // 2. Cloud sync — PHASE 1G: the forwardAgencyToCloud() delegation was
+    // removed (function deleted in Phase 1C; the call was dead and would have
+    // thrown). Sub-agency creation is Supabase-first via the hierarchy flow;
+    // the parent-child link below is pushed explicitly.
 
     // FIX (audit P0 — F1): the parent-child link was never pushed to Supabase,
     // leaving the cloud hierarchy flat (agency_parent_relationships = 0 rows).
     // Push the relationship using the cloud UUIDs of BOTH agencies (local
-    // agy_* ids are deterministic-mapped via localIdToCloudUuid, matching how
-    // forwardAgencyToCloud maps the agency row itself). Best-effort: the local
-    // link is the authority; a cloud failure is logged, not thrown.
+    // agy_* ids are deterministic-mapped via localIdToCloudUuid). Best-effort:
+    // the local link is the authority; a cloud failure is logged, not thrown.
     try {
       const sb = await this._userScopedClient() || getSupabaseClient();
       const cloudChild = isUuid(id) ? id : localIdToCloudUuid(id);
@@ -1146,6 +1157,7 @@ class AgencyControlService {
        LEFT JOIN agencies a ON a.id = cta.agency_id
        WHERE cta.agency_id IN (${placeholders})
          AND c.id <> 'default'
+         AND c.status <> 'ARCHIVED'
        ORDER BY c.name ASC`,
       scoped,
     );
@@ -1177,9 +1189,10 @@ class AgencyControlService {
         .in('agency_id', cloudScope);
       if (error) throw new Error(error.message || JSON.stringify(error));
       const rows = (data || [])
-        .filter((item) => item.companies && item.companies.id && item.companies.id !== 'default')
+        .filter((item) => item.companies && item.companies.id && item.companies.id !== 'default' && item.companies.status !== 'ARCHIVED')
         .map((item) => ({
           id: item.companies.id,
+          code: String(item.companies.id).slice(-8).toUpperCase(),
           name: item.companies.name,
           status: item.companies.status,
           agencyId: item.agency_id,
@@ -1218,6 +1231,7 @@ class AgencyControlService {
     const byId = new Map();
     for (const row of (cloud || [])) byId.set(row.id, row);
     for (const row of (local || [])) {
+      if (!row.code) row.code = String(row.id || '').slice(-8).toUpperCase();
       if (!byId.has(row.id)) byId.set(row.id, row);
     }
     return { customers: Array.from(byId.values()) };
@@ -1254,7 +1268,7 @@ class AgencyControlService {
     }
   }
 
-  async createCustomer(userId, { name, agencyId }, callerAgencyId = null) {
+  async createCustomer(userId, { name, agencyId }, callerAgencyId = null, auditCtx = null) {
     const clean = String(name || '').trim();
     if (!clean || clean.length > 200) {
       throw new ValidationError('Customer validation failed.', { name: 'Name is required (max 200 characters).' });
@@ -1347,10 +1361,21 @@ class AgencyControlService {
       console.error('[agency-control] customer mapping cloud sync threw:', custSyncErr && custSyncErr.message ? custSyncErr.message : String(custSyncErr));
     }
 
+    // Phase 1G: audit the COMPLETED creation (cloud mapping succeeded or was
+    // best-effort skipped; the local tenant row is committed either way).
+    await this._auditCustomerTenant({
+      action: ACTIONS.CREATED,
+      ownerAgencyId: agencyId,
+      actor: auditCtx && auditCtx.actor,
+      entityId: companyId,
+      newValues: { name: clean, agency_id: agencyId, provider_company_id: providerCompanyId, status: 'ACTIVE' },
+      req: auditCtx && auditCtx.req,
+    });
+
     return { id: companyId, name: clean, agencyId, agencyName: agency ? agency.name : null, status: 'ACTIVE' };
   }
 
-  async reassignCustomer(userId, customerId, { agencyId }) {
+  async reassignCustomer(userId, customerId, { agencyId }, auditCtx = null) {
     if (!agencyId) {
       throw new ValidationError('Reassignment failed.', { agencyId: 'An agency must be selected.' });
     }
@@ -1390,10 +1415,22 @@ class AgencyControlService {
     } catch (custSyncErr) {
       console.error('[agency-control] customer reassign cloud sync threw:', custSyncErr && custSyncErr.message ? custSyncErr.message : String(custSyncErr));
     }
+
+    // Phase 1G: completed tenant reassignment (an UPDATE of the owning agency).
+    await this._auditCustomerTenant({
+      action: ACTIONS.UPDATED,
+      ownerAgencyId: agencyId,
+      actor: auditCtx && auditCtx.actor,
+      entityId: customerId,
+      oldValues: { agency_id: current.agency_id },
+      newValues: { agency_id: agencyId },
+      req: auditCtx && auditCtx.req,
+    });
+
     return { id: customerId, agencyId };
   }
 
-  async changeCustomerAccess(userId, customerId, { status }, callerAgencyId = null) {
+  async changeCustomerAccess(userId, customerId, { status }, callerAgencyId = null, auditCtx = null) {
     if (!['ACTIVE', 'SUSPENDED'].includes(status)) {
       throw new ValidationError('Invalid access status.', { status: 'Access must be ACTIVE or SUSPENDED.' });
     }
@@ -1422,12 +1459,25 @@ class AgencyControlService {
     if (company && company.status === status) {
       throw new ValidationError(`Customer is already ${status}.`);
     }
+    const previousStatus = company ? company.status : null;
     this.db.run('UPDATE companies SET status = ? WHERE id = ?', [status, customerId]);
     // Sync to Supabase
     try {
       const sb = await this._userScopedClient() || getSupabaseClient();
       await sb.from('companies').update({ status }).eq('id', customerId);
     } catch { /* best-effort */ }
+
+    // Phase 1G: completed status change.
+    await this._auditCustomerTenant({
+      action: ACTIONS.STATUS,
+      ownerAgencyId: current.agency_id,
+      actor: auditCtx && auditCtx.actor,
+      entityId: customerId,
+      oldValues: { status: previousStatus },
+      newValues: { status },
+      req: auditCtx && auditCtx.req,
+    });
+
     return { id: customerId, status };
   }
 
@@ -1473,7 +1523,7 @@ class AgencyControlService {
   }
 
   /** Rename a customer tenant (updates the underlying `companies` row). */
-  async renameCustomer(userId, customerId, { name, email, full_name }, callerAgencyId = null) {
+  async renameCustomer(userId, customerId, { name, email, full_name }, callerAgencyId = null, auditCtx = null) {
     const clean = String(name || '').trim();
     if (!clean || clean.length > 200) {
       throw new ValidationError('Customer validation failed.', { name: 'Name is required (max 200 characters).' });
@@ -1500,6 +1550,7 @@ class AgencyControlService {
     if (dup) {
       throw new ValidationError('Customer validation failed.', { name: `A company named "${clean}" already exists.` });
     }
+    const oldName = (this.db.get('SELECT name FROM companies WHERE id = ?', [customerId]) || {}).name || null;
     this.db.run('UPDATE companies SET name = ? WHERE id = ?', [clean, customerId]);
     // Keep the tenant administrator's login identity in sync when the edit
     // form includes an email/name (previously the email was silently ignored).
@@ -1525,13 +1576,25 @@ class AgencyControlService {
         adminUpdated = true;
       }
     }
+
+    // Phase 1G: completed rename/update of the tenant.
+    await this._auditCustomerTenant({
+      action: ACTIONS.UPDATED,
+      ownerAgencyId: current.agency_id,
+      actor: auditCtx && auditCtx.actor,
+      entityId: customerId,
+      oldValues: oldName !== clean ? { name: oldName } : null,
+      newValues: { name: clean },
+      req: auditCtx && auditCtx.req,
+    });
+
     return { id: customerId, name: clean, agencyId: current.agency_id, adminUpdated };
   }
 
   /** Remove a customer tenant: deletes the agency mapping + history rows. The
    *  `companies` row is intentionally KEPT — other modules (contacts, deals,
    *  billing) reference it; only the tenant assignment is removed. */
-  async removeCustomer(userId, customerId, callerAgencyId = null) {
+  async removeCustomer(userId, customerId, callerAgencyId = null, auditCtx = null) {
     // Look up the relationship locally first; fall back to Supabase for
     // cloud-created tenants that have no local mirror.
     let current = this.db.get(
@@ -1564,11 +1627,22 @@ class AgencyControlService {
       await sb.from('customer_tenant_agencies').delete().eq('company_id', customerId);
       await sb.from('customer_tenant_agency_history').delete().eq('company_id', customerId);
     } catch { /* best-effort */ }
+
+    // Phase 1G: completed tenant removal (mapping deletion; companies row kept).
+    await this._auditCustomerTenant({
+      action: ACTIONS.REMOVED,
+      ownerAgencyId: current.agency_id,
+      actor: auditCtx && auditCtx.actor,
+      entityId: customerId,
+      oldValues: { agency_id: current.agency_id },
+      req: auditCtx && auditCtx.req,
+    });
+
     return { id: customerId, deleted: true };
   }
 
   /** Bulk access toggle for multiple customer tenants. Skips out-of-scope ids. */
-  async bulkCustomerAccess(userId, { ids = [], status }) {
+  async bulkCustomerAccess(userId, { ids = [], status }, auditCtx = null) {
     if (!['ACTIVE', 'SUSPENDED'].includes(status)) {
       throw new ValidationError('Invalid access status.', { status: 'Access must be ACTIVE or SUSPENDED.' });
     }
@@ -1583,13 +1657,23 @@ class AgencyControlService {
       );
       if (!current || !scoped.includes(current.agency_id)) continue;
       this.db.run('UPDATE companies SET status = ? WHERE id = ?', [status, customerId]);
+      // Phase 1G: per-tenant status audit for each tenant actually updated.
+      await this._auditCustomerTenant({
+        action: ACTIONS.STATUS,
+        ownerAgencyId: current.agency_id,
+        actor: auditCtx && auditCtx.actor,
+        entityId: customerId,
+        oldValues: { status: null },
+        newValues: { status, bulk: true },
+        req: auditCtx && auditCtx.req,
+      });
       updated += 1;
     }
     return { updated };
   }
 
   /** Bulk remove customer tenants (mapping + history only; companies kept). */
-  async bulkRemoveCustomers(userId, { ids = [] }) {
+  async bulkRemoveCustomers(userId, { ids = [] }, auditCtx = null) {
     const valid = Array.isArray(ids) ? ids.filter(Boolean) : [];
     if (!valid.length) return { removed: 0 };
     const scoped = await this.scopedAgencyIds(userId);
@@ -1604,6 +1688,15 @@ class AgencyControlService {
         this.db.run('DELETE FROM customer_tenant_agencies WHERE company_id = ?', [customerId]);
         this.db.run('DELETE FROM customer_tenant_agency_history WHERE company_id = ?', [customerId]);
       })();
+      // Phase 1G: per-tenant removal audit.
+      await this._auditCustomerTenant({
+        action: ACTIONS.REMOVED,
+        ownerAgencyId: current.agency_id,
+        actor: auditCtx && auditCtx.actor,
+        entityId: customerId,
+        oldValues: { agency_id: current.agency_id, bulk: true },
+        req: auditCtx && auditCtx.req,
+      });
       removed += 1;
     }
     return { removed };
@@ -1614,7 +1707,7 @@ class AgencyControlService {
    *  to that company, mirroring how agency admins join the agency's own
    *  tenant. Role 'CUSTOMER_ADMIN' scopes them to their own tenant's data.
    *  No agency_administrators link (that table is agency-specific). */
-  async addCustomerAdmin(userId, customerId, { fullName, email, username, password }, callerAgencyId = null) {
+  async addCustomerAdmin(userId, customerId, { fullName, email, username, password }, callerAgencyId = null, auditCtx = null) {
     // 1. Customer must exist and be in the caller's scope.
     let current = this.db.get(
       'SELECT cta.agency_id AS agency_id FROM customer_tenant_agencies cta WHERE cta.company_id = ?',
@@ -1669,6 +1762,17 @@ class AgencyControlService {
     // 4. Cloud sync — best-effort; supabase_users is a read-only mirror and
     // auth accounts are provisioned through Supabase Auth by the login flow,
     // so a silent skip is correct here (same policy as agency admins).
+
+    // Phase 1G: completed administrator assignment for this tenant.
+    await this._auditCustomerTenant({
+      action: ACTIONS.ADMIN_ASSIGNED,
+      ownerAgencyId: current.agency_id,
+      actor: auditCtx && auditCtx.actor,
+      entityId: customerId,
+      newValues: { user_id: newUserId, email: clean.email, username: clean.username || null, role: 'CUSTOMER_ADMIN' },
+      req: auditCtx && auditCtx.req,
+    });
+
     return { id: newUserId, customerId, fullName: clean.fullName, email: clean.email, username: clean.username || null, role: 'CUSTOMER_ADMIN' };
   }
 

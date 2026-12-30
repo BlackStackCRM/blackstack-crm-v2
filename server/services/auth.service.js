@@ -9,10 +9,9 @@ const { resolveHierarchyRole } = require('./rbac.service');
 const { permissionsForHierarchyRole } = require('../auth/rolePermissions');
 const {
   resilientSignIn,
-  resilientGetUser,
-  resilientRefreshToken,
   resilientSignOut,
 } = require('./supabaseResilience');
+const { supabaseRealtime } = require('./supabaseRealtimeService');
 
 class AuthService {
   constructor(conn) {
@@ -304,6 +303,10 @@ class AuthService {
           require('../auth/userTokenProvider').resetCache();
         } catch { /* sink not configured (e.g. tests) — non-fatal */ }
       }
+      // Enable Supabase Realtime subscriptions for the newly logged-in identity.
+      // Non-fatal and fire-and-forget: a Realtime failure must not block login.
+      void supabaseRealtime.enable();
+
       // Return the session access token too: with the ANON key the only way a
       // desktop client may read RLS-protected rows is by authenticating AS the
       // user (Authorization: Bearer <token>). RLS then resolves auth.uid() to
@@ -462,6 +465,9 @@ class AuthService {
       // scope so a logged-out identity can never be served cached scope.
       require('../auth/scopeCache').invalidate(context.userId || context.supabaseUserId || null);
     } catch { /* non-fatal */ }
+    // Tear down Realtime subscriptions for the signed-out identity so stale
+    // channels from the previous account cannot receive events.
+    void supabaseRealtime.disable();
     (async () => {
       try {
         const { isConfigured, getSupabaseClient } = require('../config/supabase');

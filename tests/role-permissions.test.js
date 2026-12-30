@@ -22,7 +22,10 @@ describe('client capability model', () => {
     const sub = loadPermissions('AGENCY_ADMIN', 'sub_agency').permissions;
     expect(sub.role()).toBe('sub_agency');
     expect(sub.canViewUsers()).toBe(false);
-    expect(sub.canViewSettings()).toBe(false);
+    // D-1H-1 fix: sub_agency grants include settings.view (server baseline,
+    // server/auth/rolePermissions.js) so GET /api/settings works; the sidebar
+    // Settings visibility now matches the server authority.
+    expect(sub.canViewSettings()).toBe(true);
 
     const customer = loadPermissions('USER', 'customer_tenant').permissions;
     expect(customer.role()).toBe('customer_tenant');
@@ -101,11 +104,12 @@ describe('sidebar role restrictions', () => {
         }
       } else if (role === 'sub_agency') {
         // A sub-agency operates the same CRM surface as its parent but is not
-        // granted users/settings management or any platform-only route.
+        // granted users management or any platform-only route. Settings IS
+        // visible: the server baseline grants settings.view to sub_agency.
         expect(visible).toEqual([
           'dashboard', 'leads', 'contacts', 'organizations', 'deals', 'tasks',
           'appointments', 'action-center', 'customer-bills', 'accounting', 'products',
-          'workflows', 'reports', 'profile', 'wallet',
+          'workflows', 'reports', 'settings', 'profile', 'wallet',
         ]);
       } else {
         for (const path of ['leads', 'contacts', 'organizations', 'deals', 'tasks', 'appointments',

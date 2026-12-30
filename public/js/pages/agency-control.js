@@ -104,7 +104,22 @@ window.PageModules.agencyControl = {
     document.getElementById('ac-cust-bulk-remove')?.addEventListener('click', () => this.bulkRemoveCustomers());
     document.getElementById('ac-cust-bulk-clear')?.addEventListener('click', () => { this.selectedCustomers = []; this.renderCustomers(); });
     await this.refresh();
-    return () => {};
+
+    // Register Supabase change handlers so agency/customer data refreshes
+    // automatically when agencies, admins or customer tenants change on the
+    // server (without a full-page reload).
+    const acSyncTables = ['agencies', 'agency_administrators', 'customer_tenant_agencies'];
+    this._acSyncHandlers = {};
+    for (const table of acSyncTables) {
+      this._acSyncHandlers[table] = () => this.refresh();
+      window.SyncClient.register(table, this._acSyncHandlers[table]);
+    }
+
+    return () => {
+      for (const table of acSyncTables) {
+        window.SyncClient.unregister(table, this._acSyncHandlers[table]);
+      }
+    };
   },
   showError(message) {
     const el = document.getElementById('ac-error');
@@ -578,6 +593,7 @@ window.PageModules.agencyControl = {
     const allSelected = this.customers.length > 0 && this.customers.every((c) => (this.selectedCustomers || []).includes(c.id));
     const rows = this.customers.map((c) => `<tr class="border-t">
       <td class="py-2"><input type="checkbox" data-customer-select="${this.esc(c.id)}" ${this.selectedCustomers.includes(c.id) ? 'checked' : ''} /></td>
+      <td class="py-2 font-mono text-body-sm">${this.esc(c.code || String(c.id || '').slice(-8).toUpperCase())}</td>
       <td class="py-2">${this.esc(c.name)}</td>
       <td>${this.esc(c.agencyName)}</td>
       <td>${this.esc(c.status)}</td>
@@ -596,7 +612,7 @@ window.PageModules.agencyControl = {
       </td>
     </tr>`).join('');
     host.innerHTML = rows
-      ? `<table class="w-full text-left text-body-sm"><thead><tr><th><input type="checkbox" id="ac-cust-select-all" ${allSelected ? 'checked' : ''} /></th><th>Customer</th><th>Agency</th><th>Access</th><th class="text-right">Actions</th></tr></thead><tbody>${rows}</tbody></table>`
+      ? `<table class="w-full text-left text-body-sm"><thead><tr><th><input type="checkbox" id="ac-cust-select-all" ${allSelected ? 'checked' : ''} /></th><th>Code</th><th>Customer</th><th>Agency</th><th>Access</th><th class="text-right">Actions</th></tr></thead><tbody>${rows}</tbody></table>`
       : '<p class="text-on-surface-variant">No customer tenants yet.</p>';
     this.updateCustomerBulkBar();
     this.attachCustomerActions();

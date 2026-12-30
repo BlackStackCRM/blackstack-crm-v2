@@ -100,7 +100,23 @@ window.PageModules.motherCompany = {
     main.innerHTML = this.shell();
     this.bind();
     await this.loadDashboard();
-    return () => { };
+
+    // Register Supabase change handlers so Mother Company data refreshes
+    // automatically when agencies, admins, status history, customer tenants or
+    // subscriptions change on the server (without a full-page reload).
+    const mcSyncTables = ['agencies', 'agency_administrators', 'agency_status_history',
+      'customer_tenant_agencies', 'subscriptions'];
+    this._mcSyncHandlers = {};
+    for (const table of mcSyncTables) {
+      this._mcSyncHandlers[table] = () => this.loadDashboard();
+      window.SyncClient.register(table, this._mcSyncHandlers[table]);
+    }
+
+    return () => {
+      for (const table of mcSyncTables) {
+        window.SyncClient.unregister(table, this._mcSyncHandlers[table]);
+      }
+    };
   },
 
   currentPermissions() {

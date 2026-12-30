@@ -512,6 +512,33 @@ router.post('/customer-tenants',
         customerName: name,
       });
 
+      // Phase 1G: ONE audit entry for the COMPLETED provisioning. The Edge
+      // Function runs under the service role and cannot honour aae_app_insert
+      // RLS, so the desktop writes the entry here with the caller's JWT after
+      // a confirmed 2xx provisioning response. `created:false` means the Edge
+      // Function returned an EXISTING identity idempotently — no second entry
+      // for the same tenant creation.
+      const { auditCustomerTenant } = require('../services/customerTenantAudit.service');
+      const auditClient = await new AgencyService(getConn())._userScopedClient();
+      const auditRes = await auditCustomerTenant({
+        supabase: auditClient,
+        action: 'CUSTOMER_TENANT_CREATED',
+        ownerAgencyId: null, // MC-direct: no owning agency — helper skips safely
+        actor: req.user,
+        entityId: (provisionResult.account && provisionResult.account.id) || (provisionResult.user && provisionResult.user.id),
+        newValues: {
+          email: provisionResult.user && provisionResult.user.email,
+          name: name || full_name || email.split('@')[0],
+          parent_type: 'mother_company',
+          provider_company_id: req.user.companyId,
+          created: Boolean(provisionResult.created),
+        },
+        req,
+      });
+      if (!auditRes.ok && !auditRes.skipped) {
+        console.warn('[audit] customer-tenant creation succeeded but audit write failed:', { error: auditRes.error && auditRes.error.message });
+      }
+
       res.status(201).json(successResponse({
         customer: {
           id: provisionResult.account?.id || provisionResult.user?.id,
@@ -648,6 +675,31 @@ router.post('/agencies/:id/customer-tenants',
         username: email.split('@')[0],
         customerName: name,
       });
+
+      // Phase 1G: ONE audit entry for the COMPLETED provisioning (see the
+      // MC-direct route above for the architecture note). ownerAgencyId is the
+      // resolved owning agency cloud UUID so aae_app_insert authorizes it.
+      const { auditCustomerTenant } = require('../services/customerTenantAudit.service');
+      const auditClient = await new AgencyService(getConn())._userScopedClient();
+      const auditRes = await auditCustomerTenant({
+        supabase: auditClient,
+        action: 'CUSTOMER_TENANT_CREATED',
+        ownerAgencyId: cloudAgencyId,
+        actor: req.user,
+        entityId: (provisionResult.account && provisionResult.account.id) || (provisionResult.user && provisionResult.user.id),
+        newValues: {
+          email: provisionResult.user && provisionResult.user.email,
+          name: name || full_name || email.split('@')[0],
+          parent_type: parentType,
+          agency_id: cloudAgencyId,
+          provider_company_id: req.user.companyId,
+          created: Boolean(provisionResult.created),
+        },
+        req,
+      });
+      if (!auditRes.ok && !auditRes.skipped) {
+        console.warn('[audit] customer-tenant creation succeeded but audit write failed:', { agencyId: cloudAgencyId, error: auditRes.error && auditRes.error.message });
+      }
 
       res.status(201).json(successResponse({
         customer: {
@@ -926,11 +978,11 @@ router.post('/agencies/:id/administrators/:adminId/reset-password',
         console.warn('[mother-company] password reset succeeded but profile flag sync failed:', profileError.code || 'unknown');
       }
 
-      service.audit({
+      await service.audit({
         actorId: req.user.userId,
-        companyId: req.user.companyId,
+        agencyId: agency.id,
         action: 'MOTHER_COMPANY_ADMIN_PASSWORD_RESET',
-        entityType: 'AGENCY_ADMIN',
+        entity: 'AGENCY_ADMIN',
         entityId: admin.id,
         oldValues: { agency_id: agency.id },
         newValues: { must_change_password: true },
@@ -1297,6 +1349,7 @@ router.patch('/customer-tenants/:id/archive',
         tenantId: req.params.id,
         providerCompanyId: req.user.companyId,
         actorId: req.user.supabaseUserId || req.user.userId,
+        auditCtx: { actor: req.user, req, auditClient: await new AgencyService(getConn())._userScopedClient() },
       });
       res.json(successResponse(result));
     } catch (err) { next(err); }
@@ -1315,6 +1368,7 @@ router.patch('/customer-tenants/:id/unarchive',
         tenantId: req.params.id,
         providerCompanyId: req.user.companyId,
         actorId: req.user.supabaseUserId || req.user.userId,
+        auditCtx: { actor: req.user, req, auditClient: await new AgencyService(getConn())._userScopedClient() },
       });
       res.json(successResponse(result));
     } catch (err) { next(err); }

@@ -494,6 +494,44 @@ async function createChildAccount(caller, { email, password, targetRole, display
     : await provision.provisionCustomerAuthUser({ email: mail, password, parentAgencyId: caller.localAgencyId, fullName, username, customerName: fullName, callerJwt: bearer });
 
   const user = (result && result.user) || {};
+
+  // Phase 1G: ONE audit entry for a COMPLETED customer-tenant creation via
+  // this route. `created:false` is the Edge Function's idempotent retry
+  // (existing identity returned) — no duplicate entry is written for it.
+  if (targetRole === 'customer_tenant') {
+    try {
+      const { ACTIONS, auditCustomerTenant } = require('./customerTenantAudit.service');
+      const { supabaseCreateClient, getSupabaseUrl, getAnonKey } = require('../config/supabase');
+      let auditClient = null;
+      try {
+        auditClient = supabaseCreateClient(getSupabaseUrl(), getAnonKey(), {
+          global: { headers: { Authorization: `Bearer ${callerJwt}` } },
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+      } catch { /* skip-safe below */ }
+      const auditRes = await auditCustomerTenant({
+        supabase: auditClient,
+        action: ACTIONS.CREATED,
+        ownerAgencyId: caller.localAgencyId,
+        actor: { supabaseUserId: caller.supabaseUserId || null, userId: caller.localUserId || caller.localAgencyId || null },
+        entityId: (result.account && result.account.id) || user.id,
+        newValues: {
+          email: user.email || mail,
+          name: fullName,
+          role: targetRole,
+          agency_id: caller.localAgencyId,
+          parent_agency_id: result.account ? result.account.parent_agency_id : null,
+          created: Boolean(result && result.created),
+        },
+      });
+      if (!auditRes.ok && !auditRes.skipped) {
+        console.warn('[audit] createChildAccount business op succeeded but audit write failed:', { error: auditRes.error && auditRes.error.message });
+      }
+    } catch (auditErr) {
+      console.warn('[audit] createChildAccount audit threw (business op unaffected):', auditErr && auditErr.message);
+    }
+  }
+
   mirrorChildAccountLocally({
     targetRole,
     cloudUserId: user.id,

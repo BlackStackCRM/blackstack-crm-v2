@@ -7,6 +7,8 @@ const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
 const path = require('path');
 
+const { supabaseRealtime } = require('./services/supabaseRealtimeService');
+
 const { seed } = require('./database/seed');
 const { runSafeMigrations } = require('./services/safeMigrationRunner');
 const { APP_VERSION } = require('./version');
@@ -35,6 +37,7 @@ const appointmentsRoutes = require('./routes/appointments');
 const notificationsRoutes = require('./routes/notifications');
 const notesRoutes = require('./routes/notes');
 const motherCompanyRoutes = require('./routes/motherCompany');
+const syncRoutes = require('./routes/sync');
 
 const app = express();
 
@@ -177,6 +180,22 @@ app.use('/api', (req, res, next) => {
   })).catch((err) => next(err));
 });
 
+// ── Supabase Realtime: register table subscriptions (deferred until a user
+//    logs in and supabaseRealtime.enable() is called from auth.service) ──
+const REALTIME_TABLES = [
+  'agencies',
+  'agency_administrators',
+  'agency_status_history',
+  'customer_tenant_agencies',
+  'profiles',
+  'subscriptions',
+];
+for (const table of REALTIME_TABLES) {
+  void supabaseRealtime.subscribe(table, {
+    eventTypes: ['INSERT', 'UPDATE', 'DELETE'],
+  });
+}
+
 app.use('/api/auth', authRoutes);
 // Mother Company Control Dashboard — Phase 1
 app.use('/api/mother-company', motherCompanyRoutes);
@@ -189,6 +208,7 @@ app.use('/api/wallet', require('./routes/wallet'));
 app.use('/api/subscriptions', require('./routes/subscriptions'));
 app.use('/api/storage', require('./routes/storage'));
 app.use('/api/dashboard', dashboardRoutes);
+app.use('/api/sync', syncRoutes);
 app.use('/api/contacts', contactsRoutes);
 app.use('/api/organizations', organizationsRoutes);
 app.use('/api/deals', dealsRoutes);
@@ -553,8 +573,14 @@ let currentPort = PORT;
       })
       .catch((err) => {
         console.error('[startup] Failed to start HTTP server:', err && err.message);
-        // T-04: Throw error instead of process.exit(1) to allow Electron/launcher to handle
-        throw new Error('SERVER_START_FAILED: ' + (err && err.message || 'Unknown server error'));
+        // MASTER MISSION FIX (T-04 completion): the previous `throw` here was
+        // INSIDE a promise .catch — it produced an unhandledRejection, which
+        // triggered initiateServerShutdown and killed the whole desktop app
+        // silently after "Shared SQLite database" (no dialog, no log line).
+        // Failure to bind ANY port is terminal for the desktop app: surface it
+        // through the uncaughtException channel (which Electron's whenReady
+        // catch turns into a visible error dialog and a graceful quit).
+        setImmediate(() => { throw new Error('SERVER_START_FAILED: ' + (err && err.message || 'Unknown server error')); });
       });
   };
   seed()
@@ -581,6 +607,10 @@ async function shutdown(signal) {
     const { stopSubscriptionRenewalWorkerAndWait } = require('./services/subscriptionRenewalWorker');
     await stopSubscriptionRenewalWorkerAndWait();
   } catch { /* worker may not have been started */ }
+  // Tear down Realtime subscriptions on shutdown.
+  try {
+    await supabaseRealtime.disable();
+  } catch { /* non-fatal */ }
   if (server) {
     server.close(async () => {
       try {

@@ -121,6 +121,12 @@
       window.location.href = '/login.html';
       return;
     }
+    // Start realtime push sync (WebSocket primary, 10s polling fallback) after
+    // session is validated. Page modules register handlers for the tables they
+    // care about.
+    if (window.SyncClient && !window.SyncClient.isRunning()) {
+      window.SyncClient.start();
+    }
     const hash = window.location.hash.replace('#', '') || 'dashboard';
     loadPage(hash);
   }

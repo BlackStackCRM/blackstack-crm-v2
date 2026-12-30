@@ -149,7 +149,12 @@ describe('Phase 2: UpdateService provider binding', () => {
     const status = await UpdateService.getUpdateStatus();
     expect(status.status).toBe('DISABLED');
     const version = await UpdateService.getCurrentVersion();
-    expect(version.version).toBe('1.2.30');
+    // D-2.23F-7 fix: derive the expected version from package.json instead of
+    // hard-coding it, so the assertion can no longer go stale on release bumps.
+    const { createRequire } = await import('node:module');
+    const require = createRequire(import.meta.url);
+    const expectedVersion = require('../package.json').version;
+    expect(version.version).toBe(expectedVersion);
   });
 
   it('bound provider is used and errors degrade gracefully', async () => {
