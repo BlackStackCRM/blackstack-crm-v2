@@ -1,6 +1,6 @@
 {
   "name": "blackstack-crm-v2",
-  "version": "1.2.52",
+  "version": "1.2.53",
   "description": "BlackStack CRM V2 - Full-stack CRM application",
   "main": "electron/main.js",
   "scripts": {
@@ -28,6 +28,7 @@
     "test:e2e": "node scripts/run-e2e-full.js",
     "test:e2e:ci": "node -e \"process.env.E2E_HEADLESS='true';require('./scripts/run-e2e-full.js')\"",
     "test:e2e:targeted": "node scripts/run-e2e-full.js --grep",
+    "test:e2e:electron": "playwright test --config=playwright.electron.config.js",
     "electron:release:win": "node scripts/require-signing.js && electron-builder --win nsis --publish always \"-c.win.forceCodeSigning=true\"",
     "electron:release:win:fix": "node scripts/release-win-fix.js"
   },

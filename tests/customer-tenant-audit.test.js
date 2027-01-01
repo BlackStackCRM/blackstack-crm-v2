@@ -12,6 +12,20 @@ vi.mock('../server/auth/userTokenProvider', () => ({
   getUserAccessToken: vi.fn(async () => 'test-jwt-token'),
 }));
 
+// PHASE 4 (Supabase Auth authoritative): the customer-admin flow delegates
+// identity creation to the trusted provisioning Edge Function client. Mock the
+// CJS module so the local-mirror logic can be exercised without cloud creds.
+vi.mock('../server/services/agency-admin-provision', () => ({
+  isProvisioningConfigured: vi.fn(() => true),
+  provisionCustomerAuthUser: vi.fn(async () => ({
+    user: { id: '11111111-1111-4111-8111-111111111111', email: 'a@b.co' },
+    created: true,
+  })),
+  rollbackProvisionedUser: vi.fn(async () => ({ ok: true })),
+  provisionAgencyAuthUser: vi.fn(),
+  provisionSubAgencyAuthUser: vi.fn(),
+}));
+
 const { ACTIONS, auditCustomerTenant, canonicalActorId, resolveAgencyUuid, scrub } =
   await import('../server/services/customerTenantAudit.service.js');
 
@@ -200,6 +214,9 @@ describe('AgencyControlService customer tenant audits', () => {
     svc.db.transaction = (fn) => fn();
     svc.db.run = () => { };
     svc.assertAgencyInScope = async () => { };
+    // PHASE 3/6 (Supabase-only accounts): the cloud delete is authoritative and
+    // runs FIRST; stub a successful cloud delete for this test.
+    svc._userScopedClient = async () => makeSuccessfulCtaClient();
 
     await svc.removeCustomer('u', 'cmp_1');
     expect(written).toHaveLength(1);
@@ -219,8 +236,28 @@ describe('AgencyControlService customer tenant audits', () => {
     svc.db.run = () => { };
     svc.assertAgencyInScope = async () => { };
     svc._userScopedClient = async () => null;
-
-    await svc.addCustomerAdmin('u', 'cmp_1', { fullName: 'A B', email: 'a@b.co', password: 'longpassword1' }, null, {});
+    // PHASE 4 (Supabase Auth authoritative): the service lazily requires the
+    // CJS provisioning + token modules at call time, so patch their exports
+    // directly (vi.mock cannot intercept a CJS require inside a CJS module).
+    const provision = require('../server/services/agency-admin-provision.js');
+    const prevProvision = { isConfigured: provision.isProvisioningConfigured, provision: provision.provisionCustomerAuthUser, rollback: provision.rollbackProvisionedUser };
+    provision.isProvisioningConfigured = () => true;
+    provision.provisionCustomerAuthUser = vi.fn(async () => ({
+      user: { id: '11111111-1111-4111-8111-111111111111', email: 'a@b.co' },
+      created: true,
+    }));
+    provision.rollbackProvisionedUser = vi.fn(async () => ({ ok: true }));
+    const tokenProvider = require('../server/auth/userTokenProvider.js');
+    const prevToken = tokenProvider.getUserAccessToken;
+    tokenProvider.getUserAccessToken = vi.fn(async () => 'test-jwt-token');
+    try {
+      await svc.addCustomerAdmin('u', 'cmp_1', { fullName: 'A B', email: 'a@b.co', password: 'SI_SECRET_PASSWORD_2RXTLY2Y' }, null, {});
+    } finally {
+      provision.isProvisioningConfigured = prevProvision.isConfigured;
+      provision.provisionCustomerAuthUser = prevProvision.provision;
+      provision.rollbackProvisionedUser = prevProvision.rollback;
+      tokenProvider.getUserAccessToken = prevToken;
+    }
     expect(written).toHaveLength(1);
     expect(written[0].action).toBe(ACTIONS.ADMIN_ASSIGNED);
     expect(JSON.stringify(written[0].newValues)).not.toContain('longpassword1');
@@ -231,6 +268,20 @@ function makeControlDb() {
   return {
     get: () => null, all: () => [], run: () => { },
     transaction: (fn) => fn(),
+  };
+}
+
+/** Minimal Supabase client stub whose CTA delete succeeds (cloud-authoritative
+ *  removal path tests). */
+function makeSuccessfulCtaClient() {
+  return {
+    from() {
+      return {
+        delete() { return { eq: () => Promise.resolve({ data: null, error: null }) }; },
+        select() { return this; },
+        update() { return { eq: () => Promise.resolve({ data: null, error: null }) }; },
+      };
+    },
   };
 }
 

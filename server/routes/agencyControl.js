@@ -69,7 +69,24 @@ router.post('/sub-agencies',
       // Accept both conventions — the middleware chain may or may not have
       // rewritten the frontend's camelCase key.
       const parentAgencyId = payload.parent_agency_id || payload.parentAgencyId || null;
-      const agency = await svc().createSubAgency(req.user, { name: cleanName, parentAgencyId });
+      // PHASE 3 (Supabase-only accounts): the route now delegates to the
+      // canonical Supabase-first implementation — createSubAgencySupabaseFirst()
+      // — instead of the legacy SQLite-first createSubAgency() service method.
+      // Supabase is the sole source of truth for account records; the local
+      // SQLite mirror is created only AFTER a successful cloud commit, by the
+      // canonical implementation itself. The caller's authorization and parent
+      // scope are enforced first via the Agency Control service (same checks the
+      // legacy path applied), then the canonical cloud-first creation runs.
+      const control = svc();
+      const authorizedParent = await control.authorizeSubAgencyParent(req.user, parentAgencyId);
+      const agencyService = new (require('../services/agency.service').AgencyService)(getConn());
+      const agency = await agencyService.createSubAgencySupabaseFirst({
+        parentId: authorizedParent,
+        payload: { name: cleanName },
+        actor: req.user,
+        providerCompanyId: await control.resolveParentProviderCompanyId(req.user, authorizedParent),
+        req,
+      });
       res.status(201).json(successResponse({ agency }, 201));
     } catch (err) {
       next(err);
@@ -314,6 +331,12 @@ router.post('/customers',
   requirePermission('agency_control.customers.manage'),
   [
     body('name').isString().trim().notEmpty().withMessage('Name is required.').isLength({ max: 200 }).withMessage('Name must be 200 characters or fewer.'),
+    body('legal_name').optional().isString().trim().isLength({ max: 200 }),
+    body('address').optional().isString().trim().isLength({ max: 500 }),
+    body('city').optional().isString().trim().isLength({ max: 100 }),
+    body('state').optional().isString().trim().isLength({ max: 100 }),
+    body('country').optional().isString().trim().isLength({ max: 100 }),
+    body('pincode').optional().isString().trim().isLength({ max: 20 }),
     // NOTE: app.js rewrites req.body to snake_case before routes run
     // (camelToSnake middleware), so the frontend's `agencyId` arrives as
     // `agency_id` — same trap the motherCompany routes document.
@@ -329,7 +352,7 @@ router.post('/customers',
       // wasn't active produced agencyId: undefined → misleading "An agency
       // must be selected" validation error. Accept both.
       const agencyId = payload.agency_id || payload.agencyId;
-      const customer = await svc().createCustomer(req.user.userId, { name: payload.name, agencyId }, req.user.agencyId, { actor: req.user, req });
+      const customer = await svc().createCustomer(req.user.userId, { name: payload.name, legal_name: payload.legal_name, address: payload.address, city: payload.city, state: payload.state, country: payload.country, pincode: payload.pincode, agencyId }, req.user.agencyId, { actor: req.user, req });
       res.status(201).json(successResponse({ customer }, 201));
     } catch (err) {
       next(err);

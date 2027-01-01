@@ -448,7 +448,7 @@ function assertCanCreate(caller, { role: targetRole, parentAgencyId }) {
  * @returns {{ supabaseUserId:string, email:string, username:string,
  *             role:string, parentAgencyId:string|null, created:boolean }}
  */
-async function createChildAccount(caller, { email, password, targetRole, displayName, parentAgencyId }) {
+async function createChildAccount(caller, { email, password, targetRole, displayName, parentAgencyId, legal_name, address, city, state, country, pincode }) {
   assertCanCreate(caller, { role: targetRole, parentAgencyId });
 
   const mail = String(email || '').trim().toLowerCase();
@@ -491,7 +491,7 @@ async function createChildAccount(caller, { email, password, targetRole, display
       email: mail, password, fullName, name: fullName, username,
       parentAgencyId: cloudParentForEdge, callerJwt: bearer,
     })
-    : await provision.provisionCustomerAuthUser({ email: mail, password, parentAgencyId: caller.localAgencyId, fullName, username, customerName: fullName, callerJwt: bearer });
+    : await provision.provisionCustomerAuthUser({ email: mail, password, parentAgencyId: caller.localAgencyId, fullName, username, customerName: fullName, callerJwt: bearer, legal_name, address, city, state, country, pincode });
 
   const user = (result && result.user) || {};
 

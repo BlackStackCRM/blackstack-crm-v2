@@ -87,7 +87,7 @@ async function provisionSubAgencyAuthUser({ email, password, callerJwt, fullName
  * row (trusted Supabase data) — the desktop client can no longer supply it.
  * Returns { user: { id, email }, account: { id, role, parent_agency_id, provider_company_id }, created }.
  */
-async function provisionCustomerAuthUser({ email, password, parentAgencyId, callerJwt, fullName, username, customerName }) {
+async function provisionCustomerAuthUser({ email, password, parentAgencyId, callerJwt, fullName, username, customerName, legal_name, address, city, state, country, pincode }) {
   return post({
     action: 'create_customer',
     email,
@@ -96,6 +96,12 @@ async function provisionCustomerAuthUser({ email, password, parentAgencyId, call
     full_name: fullName || null,
     username: username || null,
     name: customerName || null,
+    legal_name: legal_name || null,
+    address: address || null,
+    city: city || null,
+    state: state || null,
+    country: country || null,
+    pincode: pincode || null,
   }, callerJwt);
 }
 

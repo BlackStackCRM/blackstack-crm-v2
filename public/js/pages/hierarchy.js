@@ -513,6 +513,16 @@ window.PageModules.hierarchy = {
             <span id="h-c-username-notice" class="hidden mt-1 block text-[12px] text-on-surface-variant"></span></label>
           <label class="block"><span class="font-body-sm text-body-sm text-on-surface-variant">Temporary password * <span class="opacity-60">(min 10 characters)</span></span>
             <input id="h-c-pass" type="text" class="mt-1 w-full bg-surface-container-low border border-outline-variant/50 rounded-lg px-3 py-2 text-body-sm font-mono" /></label>
+          <label class="block"><span class="font-body-sm text-body-sm text-on-surface-variant">Legal name</span>
+            <input id="h-c-legalname" class="mt-1 w-full bg-surface-container-low border border-outline-variant/50 rounded-lg px-3 py-2 text-body-sm" placeholder="e.g. Solace Foods Pvt Ltd" /></label>
+          <label class="block"><span class="font-body-sm text-body-sm text-on-surface-variant">Address</span>
+            <input id="h-c-address" class="mt-1 w-full bg-surface-container-low border border-outline-variant/50 rounded-lg px-3 py-2 text-body-sm" placeholder="e.g. 12 Industrial Estate, Phase 2" /></label>
+          <label class="block"><span class="font-body-sm text-body-sm text-on-surface-variant">City / State / Pincode</span>
+            <div class="grid grid-cols-3 gap-2 mt-1">
+              <input id="h-c-city" class="mt-1 w-full bg-surface-container-low border border-outline-variant/50 rounded-lg px-3 py-2 text-body-sm" placeholder="City" />
+              <input id="h-c-state" class="mt-1 w-full bg-surface-container-low border border-outline-variant/50 rounded-lg px-3 py-2 text-body-sm" placeholder="State" />
+              <input id="h-c-pincode" class="mt-1 w-full bg-surface-container-low border border-outline-variant/50 rounded-lg px-3 py-2 text-body-sm" placeholder="Pincode" />
+            </div></label>
         </div>
         <div class="flex justify-end gap-2 mt-6">
           <button id="h-c-cancel" class="px-4 py-2 rounded-lg text-body-sm text-on-surface-variant hover:bg-surface-container">Cancel</button>
@@ -606,6 +616,12 @@ window.PageModules.hierarchy = {
         parentAgencyId: this.agencyId,
         password: val('h-c-pass'),
         displayName: val('h-c-name').trim(),
+        legal_name: val('h-c-legalname').trim(),
+        address: val('h-c-address').trim(),
+        city: val('h-c-city').trim(),
+        state: val('h-c-state').trim(),
+        country: 'India',
+        pincode: val('h-c-pincode').trim(),
       };
       try {
         const res = await window.API.post('/accounts/create', payload);

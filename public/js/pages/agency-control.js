@@ -77,10 +77,10 @@ window.PageModules.agencyControl = {
         </div>
       </div>
       ${this.can('agency_control.subagencies.view') ? `<section class="mb-stack-lg rounded-xl border border-outline-variant/40 p-stack-md"><h2 class="font-display text-h3 mb-stack-sm">Sub-agencies</h2>
-        ${this.can('agency_control.subagencies.create') ? '<div class="flex flex-wrap items-center gap-stack-sm mb-stack-md"><input id="ac-agency-name" placeholder="Sub-agency name" class="border rounded-lg px-3 py-2 flex-1 min-w-40" /><select id="ac-parent-agency" class="border rounded-lg px-3 py-2 min-w-48"><option value="">Select parent agency…</option></select><button id="ac-create-agency" class="rounded-lg bg-primary text-on-primary px-4 py-2 whitespace-nowrap">Create</button></div>' : ''}
+        ${this.can('agency_control.subagencies.create') ? '<div class="flex flex-wrap items-center gap-stack-sm mb-stack-md"><input id="ac-agency-name" placeholder="Sub-agency name" class="border rounded-lg px-3 py-2 flex-1 min-w-40" /><input id="ac-sa-legalname" placeholder="Legal name" class="border rounded-lg px-3 py-2 min-w-40" /><input id="ac-sa-address" placeholder="Address" class="border rounded-lg px-3 py-2 min-w-40" /><select id="ac-parent-agency" class="border rounded-lg px-3 py-2 min-w-48"><option value="">Select parent agency…</option></select><button id="ac-create-agency" class="rounded-lg bg-primary text-on-primary px-4 py-2 whitespace-nowrap">Create</button></div>' : ''}
         <div id="ac-agencies"></div></section>` : ''}
       ${this.can('agency_control.customers.manage') ? `<section class="rounded-xl border border-outline-variant/40 p-stack-md"><h2 class="font-display text-h3 mb-stack-sm">Customer tenants</h2>
-        <div class="grid grid-cols-1 md:grid-cols-[1fr_auto_auto] gap-stack-sm items-center mb-stack-md"><input id="ac-customer-name" placeholder="Customer organisation name" class="border rounded-lg px-3 py-2 w-full" /><select id="ac-customer-agency" class="border rounded-lg px-3 py-2 min-w-40"></select><button id="ac-create-customer" class="rounded-lg bg-primary text-on-primary px-4 py-2 whitespace-nowrap">Create customer tenant</button></div><div id="ac-customers"></div></section>` : ''}
+        <div class="grid grid-cols-1 md:grid-cols-[1fr_auto_auto] gap-stack-sm items-center mb-stack-md"><input id="ac-customer-name" placeholder="Customer organisation name" class="border rounded-lg px-3 py-2 w-full" /><input id="ac-ct-legalname" placeholder="Legal name" class="border rounded-lg px-3 py-2 min-w-40" /><input id="ac-ct-address" placeholder="Address" class="border rounded-lg px-3 py-2 min-w-40" /><select id="ac-customer-agency" class="border rounded-lg px-3 py-2 min-w-40"></select><button id="ac-create-customer" class="rounded-lg bg-primary text-on-primary px-4 py-2 whitespace-nowrap">Create customer tenant</button></div><div id="ac-customers"></div></section>` : ''}
       <div id="ac-modal"></div>`;
     document.getElementById('ac-create-agency')?.addEventListener('click', () => this.createAgency());
     document.getElementById('ac-create-customer')?.addEventListener('click', () => this.createCustomer());
@@ -948,14 +948,14 @@ window.PageModules.agencyControl = {
     if (!name) return this.showError('Enter a sub-agency name.');
     const parentAgencyId = document.getElementById('ac-parent-agency')?.value || null;
     if (!parentAgencyId) return this.showError('Select the parent agency this sub-agency belongs to.');
-    try { await window.API.post('/agency-control/sub-agencies', { name, parentAgencyId }); document.getElementById('ac-agency-name').value = ''; await this.refresh(); }
+    try { await window.API.post('/agency-control/sub-agencies', { name, parentAgencyId, legal_name: document.getElementById('ac-sa-legalname')?.value?.trim(), address: document.getElementById('ac-sa-address')?.value?.trim() }); document.getElementById('ac-agency-name').value = ''; await this.refresh(); }
     catch (error) { this.showError(this.apiErrorText(error, 'Could not create sub-agency.')); }
   },
   async createCustomer() {
     const name = document.getElementById('ac-customer-name')?.value?.trim();
     const agencyId = document.getElementById('ac-customer-agency')?.value;
     if (!name || !agencyId) return this.showError('Enter a customer name and choose an agency.');
-    try { await window.API.post('/agency-control/customers', { name, agencyId }); document.getElementById('ac-customer-name').value = ''; await this.refresh(); }
+    try { await window.API.post('/agency-control/customers', { name, agencyId, legal_name: document.getElementById('ac-ct-legalname')?.value?.trim(), address: document.getElementById('ac-ct-address')?.value?.trim() }); document.getElementById('ac-customer-name').value = ''; await this.refresh(); }
     catch (error) { this.showError(this.apiErrorText(error, 'Could not create customer tenant.')); }
   },
 };

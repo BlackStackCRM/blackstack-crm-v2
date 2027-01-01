@@ -1312,6 +1312,16 @@ class AgencyService {
       created_at: now,
       updated_at: now,
     };
+    for (const [key, val] of Object.entries({
+      legal_name: payload?.legal_name,
+      address: payload?.address,
+      city: payload?.city,
+      state: payload?.state,
+      country: payload?.country || 'India',
+      pincode: payload?.pincode,
+    })) {
+      if (val) companyPayload[key] = String(val).trim();
+    }
     const { error: companyError } = await supabaseClient.from('companies').insert([companyPayload]);
     if (companyError) {
       throw new AppError(companyError.message || 'Supabase company creation failed', 'SUPABASE_COMPANY_CREATE_FAILED', 502);

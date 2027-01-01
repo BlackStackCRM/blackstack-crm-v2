@@ -1110,6 +1110,8 @@ window.PageModules.motherCompany = {
             ${this.field('mc-f-cemail', 'Contact email', '', false, 'name@agency.com')}
             ${this.field('mc-f-phone', 'Contact phone', '', false, '+91 …')}
             ${this.field('mc-f-city', 'City', '', false, 'Optional')}
+            ${this.field('mc-f-address', 'Address', '', false, 'Optional')}
+            ${this.field('mc-f-state', 'State', '', false, 'Optional')}
             ${this.field('mc-f-pincode', 'Pincode', '', false, 'Optional')}
           </div>
           <div class="mt-3">
@@ -1155,7 +1157,9 @@ window.PageModules.motherCompany = {
       contact_name: val('mc-f-cname').trim(),
       contact_email: val('mc-f-cemail').trim(),
       contact_phone: val('mc-f-phone').trim(),
+      address: val('mc-f-address').trim(),
       city: val('mc-f-city').trim(),
+      state: val('mc-f-state').trim(),
       pincode: val('mc-f-pincode').trim(),
       notes: val('mc-f-notes').trim(),
     };
@@ -1236,10 +1240,13 @@ window.PageModules.motherCompany = {
           <div id="mc-sa-error" class="hidden mt-3 text-body-sm text-error"></div>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-4">
             ${this.field('mc-sa-name', 'Company name', '', true, 'Required')}
+            ${this.field('mc-sa-legalname', 'Legal name', '', false, 'Optional')}
+            ${this.field('mc-sa-address', 'Address', '', false, 'Optional')}
             ${this.field('mc-sa-cname', 'Contact name', '', false, 'Optional')}
             ${this.field('mc-sa-cemail', 'Contact email', '', false, 'name@agency.com')}
             ${this.field('mc-sa-phone', 'Contact phone', '', false, '+91 …')}
             ${this.field('mc-sa-city', 'City', '', false, 'Optional')}
+            ${this.field('mc-sa-state', 'State', '', false, 'Optional')}
             ${this.field('mc-sa-pincode', 'Pincode', '', false, 'Optional')}
           </div>
           <div class="mt-3">
@@ -1259,10 +1266,13 @@ window.PageModules.motherCompany = {
       const val = (id) => (document.getElementById(id) || {}).value || '';
       const payload = {
         name: val('mc-sa-name').trim(),
+        legal_name: val('mc-sa-legalname').trim(),
+        address: val('mc-sa-address').trim(),
         contact_name: val('mc-sa-cname').trim(),
         contact_email: val('mc-sa-cemail').trim(),
         contact_phone: val('mc-sa-phone').trim(),
         city: val('mc-sa-city').trim(),
+        state: val('mc-sa-state').trim(),
         pincode: val('mc-sa-pincode').trim(),
         notes: val('mc-sa-notes').trim(),
       };
@@ -1354,6 +1364,11 @@ window.PageModules.motherCompany = {
           <div id="mc-ct-error" class="hidden mt-3 text-body-sm text-error"></div>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-4">
             ${this.field('mc-ct-name', 'Customer name', '', true, 'Required')}
+            ${this.field('mc-ct-legalname', 'Legal name', '', false, 'Optional')}
+            ${this.field('mc-ct-address', 'Address', '', false, 'Optional')}
+            ${this.field('mc-ct-city', 'City', '', false, 'Optional')}
+            ${this.field('mc-ct-state', 'State', '', false, 'Optional')}
+            ${this.field('mc-ct-pincode', 'Pincode', '', false, 'Optional')}
           </div>
           <div class="flex justify-end gap-2 mt-6">
             <button id="mc-ct-cancel" class="px-4 py-2 rounded-lg text-body-sm text-on-surface-variant hover:bg-surface-container">Cancel</button>
@@ -1369,6 +1384,12 @@ window.PageModules.motherCompany = {
       const val = (id) => (document.getElementById(id) || {}).value || '';
       const payload = {
         name: val('mc-ct-name').trim(),
+        legal_name: val('mc-ct-legalname').trim(),
+        address: val('mc-ct-address').trim(),
+        city: val('mc-ct-city').trim(),
+        state: val('mc-ct-state').trim(),
+        country: 'India',
+        pincode: val('mc-ct-pincode').trim(),
         parent_type: parentType,
       };
       try {

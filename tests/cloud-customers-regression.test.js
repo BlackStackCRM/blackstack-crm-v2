@@ -306,6 +306,16 @@ describe('AgencyControlService.createCustomer() authorization', () => {
     svc.scopedAgencyIds = async (uid, callerAgencyId) => [callerAgencyId];
     svc.assertAgencyInScope = async () => {}; // passes: Digi Fix creates under Digi Fix
     svc.resolveAgencyId = async () => UUID_DIGIFIX; // resolves to local agency
+    // PHASE 3 (Supabase-only accounts): creation is delegated to the canonical
+    // Supabase-first implementation; stub it here (no cloud credentials in
+    // tests) and verify the authorization layer routes the request through it.
+    svc._supabaseFirstCreateCustomer = async (args) => ({
+      id: 'cmp-cloud-grand',
+      name: args.payload.name,
+      agencyId: args.agencyId,
+      parentType: args.parentType,
+      status: 'ACTIVE',
+    });
 
     const result = await svc.createCustomer(
       UUID_DIGIFIX,

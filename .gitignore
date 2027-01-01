@@ -13,6 +13,7 @@ build/
 .env*.bak
 .env.bom-bak
 .env.test
+.secrets/
 *.log
 npm-debug.log*
 yarn-debug.log*
@@ -40,6 +41,7 @@ nul
 backups/
 # Test/QA output & scratch (never commit)
 test-results*/
+artifacts/
 reports/
 WORK/
 supabase/.temp/

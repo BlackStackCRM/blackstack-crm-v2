@@ -76,6 +76,12 @@ router.post('/accounts/create',
         targetRole,
         displayName,
         parentAgencyId: requestedParent,
+        legal_name: b.legal_name,
+        address: b.address,
+        city: b.city,
+        state: b.state,
+        country: b.country,
+        pincode: b.pincode,
       });
       // assertCanCreate already rejects a parent outside the caller's scope;
       // for agency/sub_agency callers the effective parent is their own agency;

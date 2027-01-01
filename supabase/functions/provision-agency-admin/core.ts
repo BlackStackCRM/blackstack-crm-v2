@@ -52,16 +52,78 @@ function fail(code: string) {
 }
 
 /**
+ * Same SUPABASE_AUTH_LOOKUP_FAILED response, but with a non-sensitive `cause`
+ * discriminator so the desktop/logs can distinguish a caller-profile lookup
+ * failure from the Auth directory (listUsers) failure — without leaking any
+ * database detail to the client.
+ */
+function failLookup(cause: string) {
+  return {
+    status: 502,
+    body: {
+      error: {
+        code: 'SUPABASE_AUTH_LOOKUP_FAILED',
+        message: MESSAGE_BY_CODE.SUPABASE_AUTH_LOOKUP_FAILED,
+        cause,
+      },
+    },
+  };
+}
+
+/**
  * Resolve the caller from the VERIFIED Supabase Auth subject. Returns trusted
  * role / permissions / agency scope from Supabase tables only.
  */
+/**
+ * True when the target agency is a sub-agency (has a parent in
+ * agency_parent_relationships, or uses the SUB- agency_code convention).
+ * The canonical hierarchy source is agency_parent_relationships (migration 007/120);
+ * the SUB- prefix is a reliable secondary signal used by the create path.
+ */
+async function isSubAgencyAdminTarget(admin, agencyId, agencyCode) {
+  if (String(agencyCode || '').toUpperCase().startsWith('SUB-')) return true;
+  const { data } = await admin
+    .from('agency_parent_relationships')
+    .select('parent_agency_id')
+    .eq('child_agency_id', agencyId)
+    .limit(1);
+  return !!(data && data[0]);
+}
+
+/**
+ * True when targetId is the root agency itself or a descendant of it in the
+ * agency_parent_relationships tree (bounded walk). Mirrors the server's
+ * assertAgencyInScope subtree semantics so a Distribution Agency can only be
+ * allowed to administer its own agency and its sub-agency descendants.
+ */
+async function isWithinAgencySubtree(admin, targetId, rootAgencyId) {
+  if (!rootAgencyId) return false;
+  if (String(targetId) === String(rootAgencyId)) return true;
+  let current = targetId;
+  for (let depth = 0; depth < 20; depth += 1) {
+    const { data } = await admin
+      .from('agency_parent_relationships')
+      .select('parent_agency_id')
+      .eq('child_agency_id', current)
+      .limit(1);
+    if (!data || !data[0]) return false;
+    const parentId = data[0].parent_agency_id;
+    if (String(parentId) === String(rootAgencyId)) return true;
+    current = parentId;
+  }
+  return false;
+}
+
 export async function resolveCaller(admin, caller) {
   const sub = String((caller && caller.sub) || '').trim();
   if (!sub) return { ok: false, code: 'UNAUTHORIZED' };
 
   const { data: mc, error: mcErr } = await admin
     .from('mother_company_admins').select('permissions, is_active').eq('user_id', sub).maybeSingle();
-  if (mcErr) return { ok: false, code: 'SUPABASE_AUTH_LOOKUP_FAILED' };
+  if (mcErr) {
+    console.error('[provision-agency-admin] resolveCaller mother_company_admins failed:', mcErr);
+    return { ok: false, code: 'SUPABASE_AUTH_LOOKUP_FAILED', cause: 'mother_company_admins' };
+  }
   if (mc) {
     if (mc.is_active === false) return { ok: false, code: 'FORBIDDEN' };
     const permissions: string[] = Array.isArray(mc.permissions) ? mc.permissions : [];
@@ -70,7 +132,10 @@ export async function resolveCaller(admin, caller) {
 
   const { data: prof, error: pErr } = await admin
     .from('profiles').select('role, agency_id, is_active').eq('user_id', sub).maybeSingle();
-  if (pErr) return { ok: false, code: 'SUPABASE_AUTH_LOOKUP_FAILED' };
+  if (pErr) {
+    console.error('[provision-agency-admin] resolveCaller profiles failed:', pErr);
+    return { ok: false, code: 'SUPABASE_AUTH_LOOKUP_FAILED', cause: 'profiles' };
+  }
   if (!prof || prof.is_active === false) return { ok: false, code: 'FORBIDDEN' };
   const role = String(prof.role || '').toLowerCase();
   if (!role) return { ok: false, code: 'FORBIDDEN' };
@@ -83,7 +148,7 @@ export async function resolveCaller(admin, caller) {
  */
 export async function handleProvision({ admin, caller, body }: any) {
   const rc = await resolveCaller(admin, caller);
-  if (!rc.ok) return fail(rc.code);
+  if (!rc.ok) return rc.cause ? failLookup(rc.cause) : fail(rc.code);
 
   const b = body || {};
 
@@ -104,10 +169,18 @@ export async function handleProvision({ admin, caller, body }: any) {
     return { status: 200, body: { ok: true } };
   }
 
-  // Legacy "assign agency administrator" flow (platform only).
-  if (rc.role !== 'platform') return fail('FORBIDDEN');
-  const perms = rc.permissions || [];
-  if (!perms.includes('*') && !perms.includes(ADMINS_MANAGE_PERMISSION)) return fail('FORBIDDEN');
+  // Legacy "assign agency administrator" flow.
+  // Platform (MC) may target any agency. A Distribution Agency (agency) may
+  // target its own agency and its sub-agency descendants; a Sub-Agency
+  // (sub_agency) may target its own agency. The created administrator's role
+  // mirrors the TARGET agency level — a Sub-Agency administrator must NOT be
+  // created with Distribution Agency role 'agency' (role-escalation fix).
+  const isPlatform = rc.role === 'platform';
+  if (!isPlatform && rc.role !== 'agency' && rc.role !== 'sub_agency') return fail('FORBIDDEN');
+  if (isPlatform) {
+    const perms = rc.permissions || [];
+    if (!perms.includes('*') && !perms.includes(ADMINS_MANAGE_PERMISSION)) return fail('FORBIDDEN');
+  }
 
   const email = String(b.email || '').trim().toLowerCase();
   const password = String(b.password || '');
@@ -116,14 +189,33 @@ export async function handleProvision({ admin, caller, body }: any) {
   if (password.length < 10) return fail('WEAK_PASSWORD');
 
   const { data: agency, error: agencyErr } = await admin
-    .from('agencies').select('id, agency_code, company_id').eq('id', agencyId).maybeSingle();
+    .from('agencies').select('id, agency_code, company_id, provider_company_id').eq('id', agencyId).maybeSingle();
   if (agencyErr) return { status: 502, body: { error: { code: 'AGENCY_LOOKUP_FAILED', message: 'Could not verify the agency.' } } };
   if (!agency) return fail('NOT_FOUND');
+  const agencyRow = agency;
+
+  if (!isPlatform) {
+    if (!rc.agencyId) return fail('FORBIDDEN');
+    const { data: callerAgency, error: caErr } = await admin
+      .from('agencies').select('id, provider_company_id').eq('id', rc.agencyId).maybeSingle();
+    if (caErr || !callerAgency) return fail('FORBIDDEN');
+    const callerProvider = callerAgency.provider_company_id || 'default';
+    const targetProvider = agencyRow.provider_company_id || 'default';
+    if (String(targetProvider) !== String(callerProvider)) return fail('FORBIDDEN');
+    if (!(await isWithinAgencySubtree(admin, agencyId, rc.agencyId))) return fail('FORBIDDEN');
+  }
+
+  const targetIsSubAgency = await isSubAgencyAdminTarget(admin, agencyId, agencyRow.agency_code);
+  const newRole = targetIsSubAgency ? 'sub_agency' : 'agency';
+  const newRoleCode = targetIsSubAgency ? 'SUB_AGENCY_ADMIN' : 'AGENCY_ADMIN';
 
   let user: any = null;
   for (let page = 1; page <= 100; page += 1) {
     const { data, error } = await admin.auth.admin.listUsers({ page, perPage: 1000 });
-    if (error) return fail('SUPABASE_AUTH_LOOKUP_FAILED');
+    if (error) {
+      console.error('[provision-agency-admin] auth listUsers (legacy assign) failed:', error);
+      return failLookup('auth_list_users');
+    }
     const users = (data && data.users) || [];
     user = users.find((u: any) => String(u.email || '').trim().toLowerCase() === email) || null;
     if (user || users.length < 1000) break;
@@ -132,13 +224,16 @@ export async function handleProvision({ admin, caller, body }: any) {
   let created = false;
   const currentRole = String((user && user.app_metadata && user.app_metadata.role) || '').toLowerCase();
   const currentAgency = user && user.app_metadata ? user.app_metadata.agency_id : undefined;
-  if (user && currentRole && !['agency', 'agency_admin'].includes(currentRole)) return fail('CONFLICT');
+  const assignableExistingRoles = targetIsSubAgency
+    ? ['sub_agency', 'sub_agency_admin']
+    : ['agency', 'agency_admin'];
+  if (user && currentRole && !assignableExistingRoles.includes(currentRole)) return fail('CONFLICT');
   if (user && currentAgency && currentAgency !== agencyId) return fail('CONFLICT');
 
   if (!user) {
     const { data, error } = await admin.auth.admin.createUser({
       email, password, email_confirm: true,
-      app_metadata: { role: 'agency', agency_id: agencyId },
+      app_metadata: { role: newRole, agency_id: agencyId, provider_company_id: agencyRow.provider_company_id || 'default' },
     });
     if (error) return fail('SUPABASE_AUTH_CREATE_FAILED');
     user = data && data.user;
@@ -151,16 +246,16 @@ export async function handleProvision({ admin, caller, body }: any) {
   let failureCode: string | null = null;
   try {
     const { error: profErr } = await admin.from('profiles').upsert({
-      user_id: user.id, username, role: 'agency', agency_id: agencyId,
+      user_id: user.id, username, role: newRole, agency_id: agencyId,
       parent_user_id: null, must_change_password: true, is_active: true,
     }, { onConflict: 'user_id' });
     if (profErr) {
       failureCode = 'PROFILE_WRITE_FAILED';
     } else {
       const { error: linkErr } = await admin.from('agency_administrators').upsert({
-        id: user.id, agency_id: agencyId, company_id: agency.company_id || null,
+        id: user.id, agency_id: agencyId, company_id: agencyRow.company_id || null,
         user_id: String(user.id), full_name: fullName, email, username,
-        role_code: 'AGENCY_ADMIN', status: 'ACTIVE',
+        role_code: newRoleCode, status: 'ACTIVE',
         assigned_by: rc.sub, assigned_at: new Date().toISOString(),
         revoked_at: null, revoked_by: null,
       }, { onConflict: 'id' });
@@ -292,6 +387,12 @@ export async function handleAccountProvision({ admin, caller, body }: any) {
   const email = String(b.email || '').trim().toLowerCase();
   const password = String(b.password || '');
   const fullName = String(b.full_name || b.fullName || '').trim();
+  const companyLegalName = String(b.legal_name || '').trim();
+  const companyAddress = String(b.address || '').trim();
+  const companyCity = String(b.city || '').trim();
+  const companyState = String(b.state || '').trim();
+  const companyCountry = String(b.country || '').trim() || 'India';
+  const companyPincode = String(b.pincode || '').trim();
   if (!email || !password) return fail('VALIDATION_ERROR');
   if (password.length < 10) return fail('WEAK_PASSWORD');
 
@@ -299,7 +400,10 @@ export async function handleAccountProvision({ admin, caller, body }: any) {
   let user: any = null;
   for (let page = 1; page <= 100; page += 1) {
     const { data, error } = await admin.auth.admin.listUsers({ page, perPage: 1000 });
-    if (error) return fail('SUPABASE_AUTH_LOOKUP_FAILED');
+    if (error) {
+      console.error('[provision-agency-admin] auth listUsers (account provision) failed:', error);
+      return failLookup('auth_list_users');
+    }
     const users = (data && data.users) || [];
     user = users.find((u: any) => String(u.email || '').trim().toLowerCase() === email) || null;
     if (user || users.length < 1000) break;
@@ -389,9 +493,14 @@ export async function handleAccountProvision({ admin, caller, body }: any) {
       // keeps retries idempotent.
       accountId = 'cmp_' + user.id.replace(/-/g, '');
       const companyName = b.name || fullName || email.split('@')[0];
-      const { error: compErr } = await admin.from('companies').upsert({
-        id: accountId, name: companyName, status: 'ACTIVE',
-      });
+      const companyUpsert: any = { id: accountId, name: companyName, status: 'ACTIVE' };
+      if (companyLegalName) companyUpsert.legal_name = companyLegalName;
+      if (companyAddress) companyUpsert.address = companyAddress;
+      if (companyCity) companyUpsert.city = companyCity;
+      if (companyState) companyUpsert.state = companyState;
+      if (companyCountry) companyUpsert.country = companyCountry;
+      if (companyPincode) companyUpsert.pincode = companyPincode;
+      const { error: compErr } = await admin.from('companies').upsert(companyUpsert);
       if (compErr) {
         failureCode = 'ACCOUNT_WRITE_FAILED';
       } else {

@@ -93,6 +93,11 @@ function fakeDb(rows) {
           .filter((a) => params.some((p) => a.id === p))
           .map((a) => ({ ...a, parent_agency_id: a.parent_agency_id || null }));
       }
+      if (s.includes('FROM agencies a') && !s.includes('LEFT JOIN') && !s.includes('EXISTS')) {
+        return rows.agencies
+          .filter((a) => a.status !== 'TERMINATED')
+          .map((a) => ({ ...a, parent_agency_id: a.parent_agency_id || null }));
+      }
       if (s.includes('EXISTS (SELECT 1 FROM agency_parent_relationships')) {
         return rows.agencies
           .filter((a) => a.status !== 'TERMINATED')
@@ -142,32 +147,61 @@ describe('error surfacing (Phase 6)', () => {
 
 describe('createCustomer provider isolation (Phase 3/5)', () => {
   it('writes the CTA provider from the caller provider_company_id, not the agency company', async () => {
-    const inserts = [];
     const svc = new AgencyControlService({
-      get(sql, params) {
-        if (String(sql).includes('FROM companies WHERE LOWER(name)')) return null;
-        if (String(sql).includes('FROM agencies WHERE id')) return { id: 'da-1', name: 'DA One' };
-        if (String(sql).includes('FROM customer_tenant_agencies WHERE company_id')) return null;
+      get(sql) {
+        if (String(sql).includes('FROM agency_parent_relationships')) return null;
         return null;
       },
-all() { return []; },
-      run(sql, vals) { inserts.push({ sql: String(sql), vals }); return {}; },
+      all() { return []; },
+      run() { return {}; },
       transaction(fn) { return () => fn(); },
     });
     svc.assertAgencyInScope = async () => {};
     svc.callerAgency = async () => ({ id: 'da-1', company_id: 'c-da', provider_company_id: 'prov-1' });
+    svc.resolveAgencyId = async (_u, id) => id;
+    // PHASE 3 (Supabase-only accounts): the canonical implementation performs
+    // the provider write; this test verifies the AUTHORIZATION layer passes the
+    // caller's provider (not the agency's own company) to it.
+    let captured = null;
+    svc._supabaseFirstCreateCustomer = async (args) => {
+      captured = args;
+      return { id: 'cmp-new', name: 'Acme Tenant', agencyId: 'da-1', parentType: 'distribution_agency', status: 'ACTIVE' };
+    };
 
     const result = await svc.createCustomer('user-1', { name: 'Acme Tenant', agencyId: 'da-1' });
 
-    const ctaInsert = inserts.find((i) => i.sql.includes('INSERT INTO customer_tenant_agencies'));
-    expect(ctaInsert).toBeTruthy();
-    expect(ctaInsert.vals[0]).toBe(result.id);
-    expect(ctaInsert.vals[1]).toBe('da-1');
-    expect(ctaInsert.vals[2]).toBe('prov-1'); // provider, not c-da
-    expect(ctaInsert.vals[2]).not.toBe('c-da');
-    const historyInsert = inserts.find((i) => i.sql.includes('INSERT INTO customer_tenant_agency_history'));
-    expect(historyInsert).toBeTruthy();
-    expect(historyInsert.vals[3]).toBe('da-1');
+    expect(captured).toBeTruthy();
+    expect(captured.providerCompanyId).toBe('prov-1'); // provider, not c-da
+    expect(captured.providerCompanyId).not.toBe('c-da');
+    expect(captured.parentType).toBe('distribution_agency');
+    expect(result.id).toBe('cmp-new');
+  });
+
+  it('files a tenant under a sub-agency parent as parentType sub_agency (canonical hierarchy source)', async () => {
+    const svc = new AgencyControlService({
+      get(sql) {
+        if (String(sql).includes('FROM agency_parent_relationships WHERE child_agency_id')) {
+          return { parent_agency_id: 'da-1' };
+        }
+        return null;
+      },
+      all() { return []; },
+      run() { return {}; },
+      transaction(fn) { return () => fn(); },
+    });
+    svc.assertAgencyInScope = async () => {};
+    svc.callerAgency = async () => ({ id: 'sa-1', company_id: 'c-sa', provider_company_id: 'prov-1' });
+    svc.resolveAgencyId = async (_u, id) => id;
+    let captured = null;
+    svc._supabaseFirstCreateCustomer = async (args) => {
+      captured = args;
+      return { id: 'cmp-new', parentType: 'sub_agency', distributionAgencyId: 'da-1' };
+    };
+
+    await svc.createCustomer('user-1', { name: 'Sub Tenant', agencyId: 'sa-1' });
+
+    expect(captured.parentType).toBe('sub_agency');
+    expect(captured.agencyId).toBe('sa-1');
   });
 });
 
@@ -219,9 +253,219 @@ describe('AgencyControlService hierarchy reads (Phase 2/3)', () => {
     expect(customers.find((c) => c.id === 'cmp-2').agencyName).toBe('Legacy Sub');
   });
 
-  it('mother-company fallback lists every agency that has a parent relationship', async () => {
+  it('mother-company fallback lists every agency under its provider company (roots + children) for customer-tenant parent selection', async () => {
     svc.callerAgency = async () => null;
     const { agencies } = await svc.listSubAgencies('mc-user', { role: 'platform', permissions: ['*'] });
-    expect(agencies.map((a) => a.id).sort()).toEqual(['root-1', 'sa-1', 'sa-2']);
+    expect(agencies.map((a) => a.id).sort()).toEqual(['da-1', 'root-1', 'sa-1', 'sa-2']);
+  });
+
+  describe('createSubAgency scope validation (Part B fix)', () => {
+    let createSvc;
+    beforeEach(() => {
+      createSvc = new AgencyControlService({
+        get(sql, params) {
+          const s = String(sql);
+          if (s.includes('FROM agencies WHERE id = ?')) {
+            // Return parent row with provider_company_id matching caller
+            if (params[0] === 'da-1') {
+              return { id: 'da-1', name: 'DA One', status: 'ACTIVE', agency_code: 'AGY-DA1', provider_company_id: 'prov-1' };
+            }
+            if (params[0] === 'da-other') {
+              return { id: 'da-other', name: 'DA Other', status: 'ACTIVE', agency_code: 'AGY-DA2', provider_company_id: 'prov-other' };
+            }
+            if (params[0] === 'da-default') {
+              return { id: 'da-default', name: 'DA Default', status: 'ACTIVE', agency_code: 'AGY-DADEF', provider_company_id: 'default' };
+            }
+            return null;
+          }
+          if (s.includes('SELECT child_agency_id FROM agency_parent_relationships WHERE child_agency_id')) {
+            return null; // parent is not itself a sub-agency
+          }
+          return null;
+        },
+        all() { return []; },
+        run(sql, vals) { /* track writes */ },
+        transaction(fn) { return () => fn(); },
+      });
+      createSvc.callerAgency = async () => null; // Mother Company: no administered agency
+      createSvc._userScopedClient = async () => null; // no cloud client
+      // PHASE 3 (Supabase-only accounts): the legacy local-first implementation
+      // was replaced by the canonical Supabase-first one. These authorization
+      // tests only verify scope validation, so delegate creation to a stub that
+      // records the resolved parent — the canonical implementation's own cloud
+      // behaviour is covered by its dedicated tests.
+      createSvc._supabaseFirstCreate = async ({ parentId }) => ({ id: 'new-sub', parentId });
+    });
+
+    it('allows Mother Company to create sub-agency under same-provider Distribution Agency', async () => {
+      await expect(
+        createSvc.createSubAgency(
+          { role: 'platform', permissions: ['*'], companyId: 'prov-1' },
+          { name: 'Nexora', parentAgencyId: 'da-1' }
+        )
+      ).resolves.toBeDefined();
+    });
+
+    it('rejects Mother Company creating sub-agency under different-provider parent', async () => {
+      await expect(
+        createSvc.createSubAgency(
+          { role: 'platform', permissions: ['*'], companyId: 'prov-1' },
+          { name: 'Nexora', parentAgencyId: 'da-other' }
+        )
+      ).rejects.toThrow(/outside your scope/);
+    });
+
+    it('allows Distribution Agency to create sub-agency under itself', async () => {
+      createSvc.callerAgency = async () => ({ id: 'da-1', agency_code: 'AGY-DA1', name: 'DA One', status: 'ACTIVE', provider_company_id: 'prov-1' });
+      createSvc.scopedAgencyIds = async () => ['da-1', 'sa-1', 'sa-2'];
+      createSvc._supabaseFirstCreate = async ({ parentId }) => ({ id: 'new-sub', parentId });
+      await expect(
+        createSvc.createSubAgency(
+          { role: 'agency', companyId: 'prov-1', localAgencyId: 'da-1' },
+          { name: 'Sub', parentAgencyId: 'da-1' }
+        )
+      ).resolves.toMatchObject({ parentAgencyId: 'da-1' });
+    });
+
+    it('rejects Distribution Agency creating sub-agency under different parent', async () => {
+      createSvc.callerAgency = async () => ({ id: 'da-1', agency_code: 'AGY-DA1', name: 'DA One', status: 'ACTIVE', provider_company_id: 'prov-1' });
+      createSvc.scopedAgencyIds = async () => ['da-1', 'sa-1', 'sa-2'];
+      await expect(
+        createSvc.createSubAgency(
+          { role: 'agency', companyId: 'prov-1', localAgencyId: 'da-1' },
+          { name: 'Sub', parentAgencyId: 'da-other' }
+        )
+      ).rejects.toThrow(/outside your scope/);
+    });
+
+    it('allows Mother Company cloud profile (UUID companyId) under a parent with the local default provider sentinel', async () => {
+      await expect(
+        createSvc.createSubAgency(
+          { role: 'platform', permissions: ['*'], companyId: 'prov-cloud-uuid' },
+          { name: 'Nexora', parentAgencyId: 'da-default' }
+        )
+      ).resolves.toBeDefined();
+    });
+
+    it('recognizes a Mother Company platform principal that lacks the * permission code', async () => {
+      await expect(
+        createSvc.createSubAgency(
+          { role: 'platform', permissions: ['agency_control.subagencies.create'], companyId: 'prov-cloud-uuid' },
+          { name: 'Nexora', parentAgencyId: 'da-default' }
+        )
+      ).resolves.toBeDefined();
+    });
+
+    it('still rejects Mother Company under a genuinely different provider (not the default sentinel)', async () => {
+      await expect(
+        createSvc.createSubAgency(
+          { role: 'platform', permissions: ['*'], companyId: 'prov-cloud-uuid' },
+          { name: 'Nexora', parentAgencyId: 'da-other' }
+        )
+      ).rejects.toThrow(/outside your scope/);
+    });
+  });
+});
+
+describe('authorizeSubAgencyParent ID-format resolution (legacy agy_* / cloud UUID)', () => {
+  // Regression: Agency Control sends the parent agency id from the dropdown.
+  // The id may be a local SQLite id, a legacy agy_* id, or a canonical cloud
+  // UUID. The parent must be resolvable before the scope/hierarchy check.
+  function makeSvcWithAgencies(agencyRows, callerRow) {
+    const svc = new AgencyControlService({
+      get(sql, params) {
+        const s = String(sql);
+        if (s.includes('FROM agencies WHERE id = ?') && !s.includes('agency_code')) {
+          return agencyRows.find((a) => a.id === params[0]) || null;
+        }
+        if (s.includes('FROM agencies WHERE agency_code = ?')) {
+          return agencyRows.find((a) => a.agency_code === params[0]) || null;
+        }
+        if (s.includes('FROM agency_parent_relationships WHERE child_agency_id')) return null;
+        return null;
+      },
+      all() { return []; },
+      run() { return {}; },
+      transaction(fn) { return () => fn(); },
+    });
+    svc.callerAgency = async () => callerRow;
+    svc.scopedAgencyIds = async () => agencyRows.map((a) => a.id);
+    return svc;
+  }
+
+  it('accepts a local agency id as the parent (regression: no false "does not exist")', async () => {
+    const svc = makeSvcWithAgencies(
+      [{ id: 'da-1', agency_code: 'AGY-DA1', name: 'DA One', status: 'ACTIVE', provider_company_id: 'prov-1' }],
+      { id: 'da-1', agency_code: 'AGY-DA1', name: 'DA One', status: 'ACTIVE', provider_company_id: 'prov-1' }
+    );
+    const resolved = await svc.authorizeSubAgencyParent({ role: 'agency', companyId: 'prov-1' }, 'da-1');
+    expect(resolved).toBe('da-1');
+  });
+
+  it('accepts a legacy agy_* local id that exists in the agencies table', async () => {
+    const svc = makeSvcWithAgencies(
+      [{ id: 'agy_01MB4J4TQD144XEX4H04PGE90M', agency_code: 'AGY-BRAVE', name: 'Brave Info Tech', status: 'ACTIVE', provider_company_id: 'prov-1' }],
+      { id: 'agy_01MB4J4TQD144XEX4H04PGE90M', agency_code: 'AGY-BRAVE', name: 'Brave Info Tech', status: 'ACTIVE', provider_company_id: 'prov-1' }
+    );
+    const resolved = await svc.authorizeSubAgencyParent({ role: 'agency', companyId: 'prov-1' }, 'agy_01MB4J4TQD144XEX4H04PGE90M');
+    expect(resolved).toBe('agy_01MB4J4TQD144XEX4H04PGE90M');
+  });
+
+  it('still rejects a genuinely non-existent parent id', async () => {
+    const svc = makeSvcWithAgencies(
+      [{ id: 'da-1', agency_code: 'AGY-DA1', name: 'DA One', status: 'ACTIVE', provider_company_id: 'prov-1' }],
+      { id: 'da-1', agency_code: 'AGY-DA1', name: 'DA One', status: 'ACTIVE', provider_company_id: 'prov-1' }
+    );
+    await expect(
+      svc.authorizeSubAgencyParent({ role: 'agency', companyId: 'prov-1' }, 'agy_01STALENOTREAL0000000000000')
+    ).rejects.toThrow(/Sub-agency validation failed/);
+  });
+});
+
+describe('createSubAgency provider inheritance (Issue B)', () => {
+  function makeSvc(providers) {
+    const svc = new AgencyControlService({
+      get(sql, params) {
+        const s = String(sql);
+        if (s.includes('FROM agencies WHERE id = ?')) {
+          const row = providers[params[0]];
+          return row ? { id: params[0], provider_company_id: row } : null;
+        }
+        if (s.includes('FROM agency_parent_relationships WHERE child_agency_id')) return null;
+        return null;
+      },
+      all() { return []; },
+      run() { return {}; },
+      transaction(fn) { return () => fn(); },
+    });
+    svc.callerAgency = async () => null; // Mother Company: no administered agency
+    return svc;
+  }
+
+  it('passes the PARENT provider (not the MC caller cloud UUID) to the create', async () => {
+    const svc = makeSvc({ 'da-default': 'default', 'da-1': 'prov-1' });
+    let captured = null;
+    svc._supabaseFirstCreate = async (args) => { captured = args; return { id: 'new-sub', parentId: args.parentId }; };
+    const result = await svc.createSubAgency(
+      { role: 'platform', permissions: ['*'], companyId: 'prov-cloud-uuid' },
+      { name: 'Nexora', parentAgencyId: 'da-default' }
+    );
+    expect(result.parentAgencyId).toBe('da-default');
+    expect(captured).toBeTruthy();
+    expect(captured.providerCompanyId).toBe('default');
+    expect(captured.providerCompanyId).not.toBe('prov-cloud-uuid');
+  });
+
+  it('still passes the caller provider when creating under its own agency', async () => {
+    const svc = makeSvc({ 'da-1': 'prov-1' });
+    svc.callerAgency = async () => ({ id: 'da-1', provider_company_id: 'prov-1' });
+    svc.scopedAgencyIds = async () => ['da-1'];
+    let captured = null;
+    svc._supabaseFirstCreate = async (args) => { captured = args; return { id: 'new-sub', parentId: args.parentId }; };
+    await svc.createSubAgency(
+      { role: 'agency', companyId: 'prov-1', localAgencyId: 'da-1' },
+      { name: 'Sub', parentAgencyId: 'da-1' }
+    );
+    expect(captured.providerCompanyId).toBe('prov-1');
   });
 });

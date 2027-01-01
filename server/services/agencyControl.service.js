@@ -1,4 +1,4 @@
-﻿/**
+/**
  * AGENCY CONTROL SERVICE — sub-agency hierarchy + customer tenants.
  *
  * Serves public/js/pages/agency-control.js. The caller is a Distribution
@@ -23,6 +23,25 @@ const { ACTIONS, auditCustomerTenant } = require('./customerTenantAudit.service'
 
 function isUuid(str) {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(str));
+}
+
+/**
+ * True when the caller is the Mother Company platform administrator.
+ *
+ * The Mother Company is the only principal with the platform role / the local
+ * ADMIN mirror / full '*' permissions, and it has NO administered agency row
+ * in agency_administrators (callerAgency() resolves to null for it). Distribution
+ * Agency and Sub-Agency principals carry role 'agency'/'sub_agency' and a
+ * scoped agency_administrators row, so they never satisfy this helper.
+ */
+function isMotherCompanyPlatformCaller(user) {
+  if (!user) return false;
+  const role = user.role;
+  const hierarchy = user.hierarchyRole;
+  const permissions = Array.isArray(user.permissions) ? user.permissions : [];
+  return role === 'platform' || role === 'ADMIN'
+    || hierarchy === 'platform'
+    || permissions.includes('*');
 }
 
 /** Create a Supabase client carrying the caller's own JWT so RLS
@@ -235,7 +254,7 @@ class AgencyControlService {
     // View Details modal can display which root agency the sub-agency belongs
     // to. (The View modal renders from the list payload.)
     const caller = await this.callerAgency(userId);
-    const isAdmin = (user && user.role === 'ADMIN') || (Array.isArray(user && user.permissions) && user.permissions.includes('*'));
+    const isAdmin = isMotherCompanyPlatformCaller(user);
     const PARENT_SELECT = `
       SELECT a.*,
              p.id AS parent_agency_id, p.name AS parent_agency_name, p.agency_code AS parent_agency_code
@@ -249,14 +268,20 @@ class AgencyControlService {
       parentAgencyCode: r.parent_agency_code || null,
     }));
     if (isAdmin && !caller) {
-      // Mother Company operator: every agency that HAS a parent relationship.
-      // Hierarchy is the relationship, never the agency_code prefix.
-      const rows = this.db.all(
-        `SELECT a.*
-         FROM agencies a
-         WHERE EXISTS (SELECT 1 FROM agency_parent_relationships rel WHERE rel.child_agency_id = a.id)
-           AND a.status != 'TERMINATED'
-         ORDER BY a.name ASC`);
+      // Mother Company operator: every agency under their provider company —
+      // both Distribution Agencies (no parent) and Sub-Agencies (has parent).
+      // Hierarchy is the relationship table, never the agency_code prefix.
+      const providerCompanyId = user && (user.provider_company_id || user.company_id || user.companyId);
+      let query = `SELECT a.*
+                   FROM agencies a
+                   WHERE a.status != 'TERMINATED'`;
+      const params = [];
+      if (providerCompanyId) {
+        query += ` AND a.provider_company_id = ?`;
+        params.push(providerCompanyId);
+      }
+      query += ` ORDER BY a.name ASC`;
+      const rows = this.db.all(query, params);
       return { parentAgency: null, agencies: withParent(rows) };
     }
     if (!caller) return { parentAgency: null, agencies: [] };
@@ -367,71 +392,80 @@ class AgencyControlService {
   }
 
 
-  async createSubAgency(user, { name, parentAgencyId }) {
-    const cleanName = String(name || '').trim();
-    if (!cleanName) throw new ValidationError('Sub-agency validation failed.', { name: 'Name is required.' });
-    // FIX (audit F2, §3.1): id namespace parity restored. The rebuilt version
-    // used crypto.randomUUID() + 'SUB-' + Date.now(), producing ids that
-    // mismatched generateId('agy') conventions everywhere else and cloud ids
-    // that localIdToCloudUuid() would re-hash (create/create sync mismatch).
-    // company stub now uses generateId('cmp') — the same namespace
-    // createCustomer uses — instead of 'company_' + agencyId.
-    const id = generateId('agy');
-    const companyId = generateId('cmp');
-    const code = 'SUB-' + id.slice(-8).toUpperCase();
-    // Resolve the caller BEFORE any write. An agency administrator creates
-    // under their own agency by default; a Mother Company ADMIN with no
-    // administered agency may still create, but MUST choose a parent from the
-    // UI dropdown (validated below against the admin fallback scope).
+  /** PHASE 3 (Supabase-only accounts): authorize the requested parent agency
+   *  for sub-agency creation and return the CANONICAL parent id to use with
+   *  AgencyService.createSubAgencySupabaseFirst().
+   *
+   *  Authorization model (identical to the legacy implementation, now applied
+   *  BEFORE any account write anywhere):
+   *    - An agency administrator creates under their own agency by default.
+   *    - A Mother Company ADMIN (role ADMIN / '*') may choose any parent that
+   *      belongs to their own provider company.
+   *    - Any other caller may only choose a parent inside their administered
+   *      subtree (scopedAgencyIds()).
+   *    - A sub-agency can never be a parent.
+   *  Returns the parent id in the form the cloud-first implementation expects
+   *  (it resolves local agency codes to cloud UUIDs itself).
+   */
+  async authorizeSubAgencyParent(user, parentAgencyId) {
     const caller = await this.callerAgency(user && (user.userId || user));
-    const isAdmin = (user && user.role === 'ADMIN') || (Array.isArray(user && user.permissions) && user.permissions.includes('*'));
+    const isAdmin = isMotherCompanyPlatformCaller(user);
     if (!caller && !isAdmin) {
       throw new AuthorizationError('Only an agency administrator can create sub-agencies.');
     }
-    // PARENT SELECTION (task: "Parent Agency" dropdown):
-    // The UI now sends the agency the new sub-agency belongs under. Default is
-    // the caller's own agency (audited behavior). An explicitly provided parent
-    // must exist locally and be inside the caller's scope — otherwise the
-    // parent link would silently orphan the new agency (scopedAgencyIds could
-    // never see it) or leak cross-tenant structure.
     let parentId = caller ? caller.id : null;
-    let parentProvider = null;
     if (parentAgencyId && String(parentAgencyId).trim() && (!caller || String(parentAgencyId).trim() !== caller.id)) {
       const requested = String(parentAgencyId).trim();
-      // FIX (cloud-id parity): the Parent Agency dropdown is populated from
-      // /mother-company/agencies, whose rows carry SUPABASE UUID ids — while
-      // this table (and agency_parent_relationships) key on LOCAL ids. A UUID
-      // parent that is missing locally is NOT an error: resolve cloud → local
-      // by agency_code (the audited pattern) and use the local id. Only a
-      // genuinely unknown id (neither local nor cloud) is rejected.
-      let parentRow = this.db.get(
-        'SELECT id, name, status, agency_code, provider_company_id FROM agencies WHERE id = ?',
-        [requested],
-      );
+      // Resolve the requested parent to a local agency row. The requested id
+      // may be a canonical cloud UUID, a local SQLite id, or a legacy/local
+      // agy_* id. resolveAgencyId handles all three (cloud UUID -> local via
+      // agency_code, local agy_* -> itself, unknown -> null) so stale or
+      // mismatched ID formats no longer produce "Selected parent agency does
+      // not exist" for a parent that exists in canonical cloud data.
+      let parentRow = null;
+      try {
+        const resolvedLocalId = await this.resolveAgencyId(user && (user.userId || user), requested);
+        if (resolvedLocalId) {
+          parentRow = this.db.get('SELECT id, name, status, agency_code, provider_company_id FROM agencies WHERE id = ?', [resolvedLocalId]);
+        }
+      } catch { /* fall through to direct lookups below */ }
+      if (!parentRow && !isUuid(requested)) {
+        // Local/legacy id: look up directly by id, then by agency_code only
+        // when the caller supplies the code (id is the canonical lookup key).
+        parentRow = this.db.get('SELECT id, name, status, agency_code, provider_company_id FROM agencies WHERE id = ?', [requested]);
+      }
       if (!parentRow && isUuid(requested)) {
         try {
           const sb = getSupabaseClient();
           const { data, error } = await sb.from('agencies').select('id, agency_code, name, status, provider_company_id').eq('id', requested).limit(1);
           if (!error && data && data[0] && data[0].agency_code) {
-            parentRow = this.db.get(
-              'SELECT id, name, status, agency_code, provider_company_id FROM agencies WHERE agency_code = ?',
-              [data[0].agency_code],
-            );
+            parentRow = this.db.get('SELECT id, name, status, agency_code, provider_company_id FROM agencies WHERE agency_code = ?', [data[0].agency_code]);
           }
         } catch { /* cloud lookup unavailable — fall through to the error below */ }
       }
       if (!parentRow) {
         throw new ValidationError('Sub-agency validation failed.', { parentAgencyId: 'Selected parent agency does not exist.' });
       }
-      // Scope check against the RESOLVED LOCAL id (a cloud UUID will not be
-      // in the local scope list; the local row's id is the canonical key).
-      const scoped = await this.scopedAgencyIds(user && (user.userId || user));
-      if (!scoped.includes(parentRow.id)) {
-        throw new AuthorizationError('The selected parent agency is outside your scope.');
+      if (isAdmin) {
+        const callerProviderId = user && (user.provider_company_id || user.company_id || user.companyId);
+        const parentProvider = parentRow.provider_company_id || '';
+        const sameProvider = String(parentProvider) === String(callerProviderId || '');
+        // The Mother Company is the root provider. Local mirrors store its
+        // provider sentinel as 'default', while the cloud platform profile
+        // carries the provider UUID returned by current_mc_provider_company_id().
+        // Treat 'default' as the Mother Company provider so this scope check
+        // is not defeated by that representation difference (a DA/SA never
+        // reaches this branch because they are not platform principals).
+        const motherCompanySentinel = isMotherCompanyPlatformCaller(user) && parentProvider === 'default';
+        if (!sameProvider && !motherCompanySentinel) {
+          throw new AuthorizationError('The selected parent agency is outside your scope.');
+        }
+      } else {
+        const scoped = await this.scopedAgencyIds(user && (user.userId || user));
+        if (!scoped.includes(parentRow.id)) {
+          throw new AuthorizationError('The selected parent agency is outside your scope.');
+        }
       }
-      // Guard: a sub-agency cannot be a parent (one level of hierarchy by
-      // design; deep nesting was never specified). Hierarchy is the
-      // relationship table, not the agency_code prefix.
       const parentRel = this.db.get(
         'SELECT child_agency_id FROM agency_parent_relationships WHERE child_agency_id = ? LIMIT 1',
         [parentRow.id],
@@ -439,73 +473,89 @@ class AgencyControlService {
       if (parentRel) {
         throw new ValidationError('Sub-agency validation failed.', { parentAgencyId: 'A sub-agency cannot be a parent agency. Choose a distribution agency.' });
       }
-      parentProvider = parentRow.provider_company_id || null;
-      // Use the LOCAL id for the relationship row — agency_parent_relationships
-      // keys on local ids (scopedAgencyIds/listSubAgencies join on them).
       parentId = parentRow.id;
     }
     if (!parentId && !isAdmin) {
       throw new ValidationError('Sub-agency validation failed.', { parentAgencyId: 'Select the parent agency this sub-agency belongs to.' });
     }
+    if (!parentId && isAdmin) {
+      throw new ValidationError('Sub-agency validation failed.', { parentAgencyId: 'Select the parent agency this sub-agency belongs to.' });
+    }
+    return parentId;
+  }
 
-    // 1. Save to Local SQLite (Ensure related companies exist first to avoid FK errors)
-    try {
-      // The new sub-agency inherits the PARENT's provider company (or the
-      // caller's for a same-agency parent) — never a hardcoded 'default' — so
-      // non-default providers stay isolated.
-      const providerCompanyId = parentProvider
-      || (caller && (caller.provider_company_id || caller.company_id))
-      || 'default';
-      this.db.run(
-        'INSERT OR IGNORE INTO companies (id, name, status) VALUES (?, ?, ?)',
-        [providerCompanyId, providerCompanyId === 'default' ? 'Default Provider' : providerCompanyId, 'ACTIVE'],
-      );
-      // Ensure the agency's own tenant company exists
-      this.db.run('INSERT OR IGNORE INTO companies (id, name, status) VALUES (?, ?, ?)', [companyId, cleanName, 'ACTIVE']);
+  /** PHASE 3: resolve the provider company id that owns sub-agency creation —
+   *  the caller's provider company, never a hardcoded default. Used as the
+   *  providerCompanyId input to createSubAgencySupabaseFirst(); the canonical
+   *  implementation independently verifies the parent's provider matches. */
+  async resolveCallerProviderCompanyId(user) {
+    const caller = await this.callerAgency(user && (user.userId || user));
+    return (caller && (caller.provider_company_id || caller.company_id))
+      || (user && (user.provider_company_id || user.company_id || user.companyId))
+      || null;
+  }
 
-      // Insert the agency
-      this.db.run(
-        'INSERT INTO agencies (id, company_id, provider_company_id, name, agency_code, status) VALUES (?, ?, ?, ?, ?, ?)',
-        [id, companyId, providerCompanyId, cleanName, code, 'PENDING']
+  /**
+   * Resolve the provider company a NEW sub-agency must inherit: the PARENT
+   * agency's provider_company_id — never the caller's. The child inherits its
+   * parent's provider (AgencyService.createSubAgencySupabaseFirst inserts
+   * parentRow.provider_company_id and guards the passed value against it), so
+   * passing the caller's provider would make a Mother Company whose cloud
+   * provider UUID differs from the local parent sentinel ('default') fail the
+   * cross-provider guard after authorization already succeeded.
+   */
+  async resolveParentProviderCompanyId(user, parentAgencyId) {
+    if (parentAgencyId && String(parentAgencyId).trim()) {
+      const requested = String(parentAgencyId).trim();
+      let parentRow = this.db.get(
+        'SELECT id, provider_company_id FROM agencies WHERE id = ?',
+        [requested],
       );
-      // Parent link only when a parent exists. ROOT agencies (created by the
-      // Mother Company operator via the MC page) have no parent link by
-      // design — strict separation: roots are MC territory, subs are AC.
-      if (parentId) {
-        this.db.run(
-          'INSERT INTO agency_parent_relationships (child_agency_id, parent_agency_id, created_by) VALUES (?,?,?)',
-          [id, parentId, user && user.userId],
-        );
+      if (!parentRow && isUuid(requested)) {
+        try {
+          const sb = getSupabaseClient();
+          const { data, error } = await sb.from('agencies').select('id, agency_code, provider_company_id').eq('id', requested).limit(1);
+          if (!error && data && data[0] && data[0].agency_code) {
+            parentRow = this.db.get(
+              'SELECT id, provider_company_id FROM agencies WHERE agency_code = ?',
+              [data[0].agency_code],
+            );
+          }
+        } catch { /* cloud lookup unavailable — fall back to the caller provider below */ }
       }
-    } catch (err) {
-      console.error('Local create failed:', err);
-      throw err;
+      if (parentRow && parentRow.provider_company_id) return parentRow.provider_company_id;
     }
+    return this.resolveCallerProviderCompanyId(user);
+  }
 
-    // 2. Cloud sync — PHASE 1G: the forwardAgencyToCloud() delegation was
-    // removed (function deleted in Phase 1C; the call was dead and would have
-    // thrown). Sub-agency creation is Supabase-first via the hierarchy flow;
-    // the parent-child link below is pushed explicitly.
-
-    // FIX (audit P0 — F1): the parent-child link was never pushed to Supabase,
-    // leaving the cloud hierarchy flat (agency_parent_relationships = 0 rows).
-    // Push the relationship using the cloud UUIDs of BOTH agencies (local
-    // agy_* ids are deterministic-mapped via localIdToCloudUuid). Best-effort:
-    // the local link is the authority; a cloud failure is logged, not thrown.
-    try {
-      const sb = await this._userScopedClient() || getSupabaseClient();
-      const cloudChild = isUuid(id) ? id : localIdToCloudUuid(id);
-      const cloudParent = isUuid(parentId) ? parentId : localIdToCloudUuid(parentId);
-      const { error: relErr } = await sb.from('agency_parent_relationships').upsert(
-        [{ child_agency_id: cloudChild, parent_agency_id: cloudParent, created_by: (user && user.userId) || null }],
-        { onConflict: 'child_agency_id' },
-      );
-      if (relErr) console.error('[agency-control] parent relationship cloud sync failed:', relErr.message || JSON.stringify(relErr));
-    } catch (relSyncErr) {
-      console.error('[agency-control] parent relationship cloud sync threw:', relSyncErr && relSyncErr.message ? relSyncErr.message : String(relSyncErr));
-    }
-
-    return { id, name: cleanName, agencyCode: code, status: 'PENDING', parentAgencyId: parentId };
+  async createSubAgency(user, { name, parentAgencyId }) {
+    // PHASE 3 (Supabase-only accounts): the legacy SQLite-first implementation
+    // (local INSERT into companies/agencies followed by best-effort cloud
+    // sync) has been retired. Any remaining caller of this method is routed
+    // through the canonical Supabase-first implementation
+    // (AgencyService.createSubAgencySupabaseFirst) after authorization, so
+    // Supabase is the sole source of truth and no local-first account write
+    // happens anywhere.
+    const cleanName = String(name || '').trim();
+    if (!cleanName) throw new ValidationError('Sub-agency validation failed.', { name: 'Name is required.' });
+    const parentId = await this.authorizeSubAgencyParent(user, parentAgencyId);
+    const providerCompanyId = await this.resolveParentProviderCompanyId(user, parentId);
+    // _supabaseFirstCreate is injectable so tests can verify authorization
+    // without cloud credentials; production always routes through
+    // AgencyService.createSubAgencySupabaseFirst (Supabase = source of truth).
+    const create = this._supabaseFirstCreate
+      || (async (args) => {
+        const { AgencyService } = require('./agency.service');
+        return new AgencyService(this.db).createSubAgencySupabaseFirst(args);
+      });
+    const localAgency = await create({
+      parentId,
+      payload: { name: cleanName },
+      actor: user && (user.userId ? { id: user.userId, supabaseUserId: user.userId } : user),
+      providerCompanyId,
+    });
+    const result = toCamelAgency(localAgency) || localAgency;
+    return { ...result, parentAgencyId: parentId };
   }
   async changeSubAgencyStatus(userId, agencyId, { status, reason }) {
     if (!STATUS_VALUES.includes(status)) {
@@ -781,10 +831,18 @@ class AgencyControlService {
     const existingLink = localUser && this.db.get(
       'SELECT id, agency_id, status FROM agency_administrators WHERE user_id = ?', [localUser.id],
     );
-    const { isConfigured, getSupabaseClient } = require('../config/supabase');
-    const supabase = isConfigured() ? getSupabaseClient() : null;
+    const { getServiceRoleClient } = require('../config/supabase');
+    const { getUserAccessToken } = require('../auth/userTokenProvider');
+    const provision = require('../services/agency-admin-provision');
+    const useProvisioning = provision.isProvisioningConfigured();
+    let supabase = null;
+    if (!useProvisioning) {
+      supabase = getServiceRoleClient();
+      if (!supabase) {
+        throw new AppError('Supabase Auth administrator provisioning is not configured. Set SUPABASE_PROVISION_URL to delegate privileged Auth operations.', 'PROVISION_NOT_CONFIGURED', 503);
+      }
+    }
     const { ensureAgencyAuthUser, findAuthUserByEmail } = require('./agency-admin-auth');
-    const authMatch = supabase ? await findAuthUserByEmail(supabase, clean.email) : null;
     if (usernameOwner && (!localUser || usernameOwner.id !== localUser.id)) {
       throw new AppError('That username is already assigned to another user.', 'CONFLICT', 409);
     }
@@ -798,7 +856,23 @@ class AgencyControlService {
 
     let authUser = null;
     let authCreated = false;
-    if (supabase) {
+    if (useProvisioning) {
+      const cloudCallerJwt = await getUserAccessToken();
+      if (!cloudCallerJwt) {
+        throw new AppError('Cannot provision administrator: no cloud session for the provisioning service.', 'PROVISION_NO_CLOUD_SESSION', 502);
+      }
+      const identity = await provision.provisionAgencyAuthUser({
+        email: clean.email,
+        password: clean.password,
+        agencyId: localIdToCloudUuid(agencyId) || agencyId,
+        fullName: clean.fullName,
+        username: clean.username,
+        callerJwt: `Bearer ${cloudCallerJwt}`,
+      });
+      authUser = identity.user;
+      authCreated = identity.created;
+    } else if (supabase) {
+      const authMatch = await findAuthUserByEmail(supabase, clean.email);
       const identity = await ensureAgencyAuthUser(supabase, {
         email: clean.email, username: clean.username, password: clean.password,
         agencyId: localIdToCloudUuid(agencyId) || agencyId,
@@ -850,10 +924,23 @@ class AgencyControlService {
         }
       })();
     } catch (error) {
-      if (authCreated && authUser && supabase) {
-        const { error: rollbackError } = await supabase.auth.admin.deleteUser(authUser.id);
-        if (rollbackError && rollbackError.code !== 'user_not_found') {
-          console.error('[agency-admin] created Auth identity needs cleanup after local transaction failure', { authUserId: authUser.id, code: rollbackError.code || 'unknown' });
+      if (authCreated && authUser) {
+        if (useProvisioning) {
+          const cloudCallerJwt = await getUserAccessToken();
+          if (cloudCallerJwt) {
+            const { error: rollbackError } = await provision.rollbackProvisionedUser({
+              userId: authUser.id,
+              callerJwt: `Bearer ${cloudCallerJwt}`,
+            });
+            if (rollbackError && !rollbackError.ok) {
+              console.error('[agency-admin] rollback of provisioned Auth identity failed after local transaction failure', { authUserId: authUser.id, error: rollbackError.message || String(rollbackError) });
+            }
+          }
+        } else if (supabase) {
+          const { error: rollbackError } = await supabase.auth.admin.deleteUser(authUser.id);
+          if (rollbackError && rollbackError.code !== 'user_not_found') {
+            console.error('[agency-admin] created Auth identity needs cleanup after local transaction failure', { authUserId: authUser.id, code: rollbackError.code || 'unknown' });
+          }
         }
       }
       const msg = String(error && error.message || error);
@@ -1268,14 +1355,30 @@ class AgencyControlService {
     }
   }
 
-  async createCustomer(userId, { name, agencyId }, callerAgencyId = null, auditCtx = null) {
+  async createCustomer(userId, { name, legal_name, address, city, state, country, pincode, agencyId }, callerAgencyId = null, auditCtx = null) {
     const clean = String(name || '').trim();
+    const cleanLegalName = legal_name ? String(legal_name).trim() : null;
+    const cleanAddress = address ? String(address).trim() : null;
+    const cleanCity = city ? String(city).trim() : null;
+    const cleanState = state ? String(state).trim() : null;
+    const cleanCountry = country ? String(country).trim() || 'India' : null;
+    const cleanPincode = pincode ? String(pincode).trim() : null;
     if (!clean || clean.length > 200) {
       throw new ValidationError('Customer validation failed.', { name: 'Name is required (max 200 characters).' });
     }
     if (!agencyId) {
       throw new ValidationError('Customer validation failed.', { agencyId: 'An agency must be selected.' });
     }
+    // ── PHASE 3 (Supabase-only accounts): authorization-only prelude ──────────
+    // The legacy SQLite-first implementation (local companies/CTA/history
+    // INSERTs + a "Cloud Agency" stub, followed by best-effort cloud upsert)
+    // has been retired. This method now AUTHORIZES the request and delegates
+    // the account creation to the canonical Supabase-first implementation
+    // (AgencyService.createCustomerTenantSupabaseFirst), where Supabase is the
+    // authoritative persistence and the local mirror is built only AFTER cloud
+    // success. No SQLite account write happens here, and a cloud failure leaves
+    // no local account rows behind.
+
     // Resolve the caller's authorized agency from trusted server-side data.
     // The JWT agencyId (callerAgencyId) is server-signed and takes precedence.
     // Never trust frontend-provided agency IDs as authorization.
@@ -1292,87 +1395,60 @@ class AgencyControlService {
     // Enforce agency authorization on the backend for every customer-creation
     // request. The requested agency must belong to the caller's hierarchy.
     await this.assertAgencyInScope(userId, agencyId, caller.id);
-    // When the frontend sends a cloud UUID that cannot be resolved to a local
-    // ID (e.g. the local agency doesn't have a matching agency_code), fall back
-    // to the caller's own verified local agency. This prevents FK constraint
-    // failures when inserting into customer_tenant_agencies.
-    if (isUuid(agencyId) && caller.id && !isUuid(caller.id)) {
-      agencyId = caller.id;
-    }
-    const dup = this.db.get('SELECT id FROM companies WHERE LOWER(name) = LOWER(?) LIMIT 1', [clean]);
-    if (dup) {
-      throw new ValidationError('Customer validation failed.', { name: `A company named "${clean}" already exists.` });
-    }
-    // The CTA provider is the caller's PROVIDER company — never the
-    // agency's own tenant company (company_id) and never a hardcoded 'default'.
-    const providerCompanyId = (caller && (caller.provider_company_id || caller.company_id))
-      || 'default';
-    // Register a stub agency for cloud-authenticated callers whose cloud UUID
-    // has no local agency_administrators mirror. Done ONLY after scope check
-    // passes, so it cannot be used to bypass authorization. Satisfies FK
-    // constraints on customer_tenant_agencies.agency_id.
-    if (!resolved && isUuid(agencyId) && !this.db.get('SELECT id FROM agencies WHERE id = ?', [agencyId])) {
-      try {
-        this.db.run(
-          'INSERT INTO agencies (id, agency_code, name, status, provider_company_id, company_id) VALUES (?, ?, ?, ?, ?, ?)',
-          [agencyId, agencyId, 'Cloud Agency', 'ACTIVE', 'default', 'default'],
-        );
-      } catch { /* ignore races; agencyExists check below will catch real conflicts */ }
-    }
-    const agencyExists = this.db.get('SELECT id FROM agencies WHERE id = ?', [agencyId]);
-     if (!agencyExists) {
-       console.error('[AGENCY-NOT-FOUND-DIAG] fn=createCustomer lookup=agencies.byId targetId=%s userId=%s callerAgencyId=%s', agencyId, userId, callerAgencyId);
-       throw new NotFoundError('Agency', agencyId);
-     }
-    const companyId = this.db.transaction(() => {
-      const id = generateId('cmp');
-      this.db.run('INSERT INTO companies (id, name, status) VALUES (?,?,?)', [id, clean, 'ACTIVE']);
-      this.db.run(
-        'INSERT INTO customer_tenant_agencies (company_id, agency_id, provider_company_id, assigned_by) VALUES (?,?,?,?)',
-        [id, agencyId, providerCompanyId, userId],
-      );
-      this.db.run(
-        'INSERT INTO customer_tenant_agency_history (id, company_id, old_agency_id, new_agency_id, changed_by) VALUES (?,?,?,?,?)',
-        [generateId('ctah'), id, null, agencyId, userId],
-      );
-      return id;
-    })();
-    const agency = this.db.get('SELECT name FROM agencies WHERE id = ?', [agencyId]);
 
-    // FIX (audit P1 — F2): the customer mapping was never pushed to Supabase,
-    // and pushing it blind would fail the FK customer_tenant_agencies.company_id
-    // → companies.id unless the customer's company row exists in the cloud
-    // first (this is exactly what blocked the Digisolution mapping).
-    // Order matters: (1) company stub, (2) mapping. Best-effort — local is
-    // the authority; failures are logged, not thrown.
+    // Determine the parent type from the CANONICAL hierarchy source
+    // (agency_parent_relationships — never agencies.parent_agency_id): if the
+    // selected agency is itself a child, the tenant is filed under a
+    // sub-agency and the canonical flow links BOTH the sub-agency and its
+    // owning Distribution Agency.
+    let parentType = 'distribution_agency';
     try {
-      const sb = await this._userScopedClient() || getSupabaseClient();
-      const cloudAgencyId = isUuid(agencyId) ? agencyId : localIdToCloudUuid(agencyId);
-      await sb.from('companies').upsert(
-        [{ id: companyId, name: clean, status: 'ACTIVE' }],
-        { onConflict: 'id' },
+      const rel = this.db.get(
+        'SELECT parent_agency_id FROM agency_parent_relationships WHERE child_agency_id = ? LIMIT 1',
+        [agencyId],
       );
-      const { error: mapErr } = await sb.from('customer_tenant_agencies').upsert(
-        [{ company_id: companyId, agency_id: cloudAgencyId, provider_company_id: providerCompanyId, assigned_by: userId }],
-        { onConflict: 'company_id' },
-      );
-      if (mapErr) console.error('[agency-control] customer mapping cloud sync failed:', mapErr.message || JSON.stringify(mapErr));
-    } catch (custSyncErr) {
-      console.error('[agency-control] customer mapping cloud sync threw:', custSyncErr && custSyncErr.message ? custSyncErr.message : String(custSyncErr));
-    }
+      if (rel && rel.parent_agency_id) parentType = 'sub_agency';
+    } catch { /* relationship table unavailable — treat as distribution agency */ }
 
-    // Phase 1G: audit the COMPLETED creation (cloud mapping succeeded or was
-    // best-effort skipped; the local tenant row is committed either way).
-    await this._auditCustomerTenant({
-      action: ACTIONS.CREATED,
-      ownerAgencyId: agencyId,
-      actor: auditCtx && auditCtx.actor,
-      entityId: companyId,
-      newValues: { name: clean, agency_id: agencyId, provider_company_id: providerCompanyId, status: 'ACTIVE' },
+    // The provider company is the caller's PROVIDER company — never the
+    // agency's own tenant company and never a hardcoded 'default'. The
+    // canonical implementation independently verifies the parent's provider.
+    const providerCompanyId = await this.resolveCallerProviderCompanyId({ userId })
+      || (caller && (caller.provider_company_id || caller.company_id))
+      || null;
+
+    // _supabaseFirstCreateCustomer is injectable so tests can verify the
+    // authorization contract without cloud credentials; production always
+    // routes through AgencyService.createCustomerTenantSupabaseFirst.
+    const create = this._supabaseFirstCreateCustomer
+      || (async (args) => {
+        const { AgencyService } = require('./agency.service');
+        return new AgencyService(this.db).createCustomerTenantSupabaseFirst(args);
+      });
+
+    const localCustomer = await create({
+      agencyId,
+      parentType,
+      payload: { name: clean, legal_name: cleanLegalName, address: cleanAddress, city: cleanCity, state: cleanState, country: cleanCountry, pincode: cleanPincode },
+      actor: { id: userId, supabaseUserId: userId },
+      providerCompanyId,
       req: auditCtx && auditCtx.req,
     });
 
-    return { id: companyId, name: clean, agencyId, agencyName: agency ? agency.name : null, status: 'ACTIVE' };
+    return {
+      id: localCustomer.id,
+      name: localCustomer.name || clean,
+      legal_name: localCustomer.legal_name,
+      address: localCustomer.address,
+      city: localCustomer.city,
+      state: localCustomer.state,
+      country: localCustomer.country,
+      pincode: localCustomer.pincode,
+      agencyId,
+      parentType,
+      distributionAgencyId: localCustomer.distributionAgencyId || null,
+      status: localCustomer.status || 'ACTIVE',
+    };
   }
 
   async reassignCustomer(userId, customerId, { agencyId }, auditCtx = null) {
@@ -1391,29 +1467,39 @@ class AgencyControlService {
     if (current.agency_id === agencyId) {
       throw new ValidationError('Customer is already assigned to that agency.');
     }
-    this.db.transaction(() => {
-      this.db.run(
-        'UPDATE customer_tenant_agencies SET agency_id = ?, assigned_by = ?, assigned_at = CURRENT_TIMESTAMP WHERE company_id = ?',
-        [agencyId, userId, customerId],
+    // ── PHASE 3/6 (Supabase-only accounts): Supabase is authoritative for the
+    // tenant mapping. The cloud UPDATE runs FIRST and its failure aborts the
+    // operation — no local-first authoritative write and no fallback. The local
+    // mirror is updated only AFTER cloud success (operational data only).
+    const cloudAgencyId = isUuid(agencyId) ? agencyId : localIdToCloudUuid(agencyId);
+    const sb = await this._userScopedClient() || getSupabaseClient();
+    const { error: mapErr } = await sb.from('customer_tenant_agencies')
+      .update({ agency_id: cloudAgencyId, assigned_by: userId, assigned_at: new Date().toISOString() })
+      .eq('company_id', customerId)
+      .select('company_id')
+      .limit(1);
+    if (mapErr) {
+      throw new AppError(
+        mapErr.message || 'Supabase customer tenant reassignment failed',
+        'SUPABASE_CTA_REASSIGN_FAILED',
+        502,
       );
-      this.db.run(
-        'INSERT INTO customer_tenant_agency_history (id, company_id, old_agency_id, new_agency_id, changed_by) VALUES (?,?,?,?,?)',
-        [generateId('ctah'), customerId, current.agency_id, agencyId, userId],
-      );
-    })();
+    }
 
-    // FIX (audit P1 companion): keep the cloud mapping in sync on reassign —
-    // otherwise the cloud row still points at the OLD agency after a local
-    // reassignment. Best-effort, local is authoritative.
+    // Local operational mirror (post-cloud-success; failures logged, not fatal).
     try {
-      const sb = await this._userScopedClient() || getSupabaseClient();
-      const cloudAgencyId = isUuid(agencyId) ? agencyId : localIdToCloudUuid(agencyId);
-      const { error: mapErr } = await sb.from('customer_tenant_agencies')
-        .update({ agency_id: cloudAgencyId, assigned_by: userId, assigned_at: new Date().toISOString() })
-        .eq('company_id', customerId);
-      if (mapErr) console.error('[agency-control] customer reassign cloud sync failed:', mapErr.message || JSON.stringify(mapErr));
-    } catch (custSyncErr) {
-      console.error('[agency-control] customer reassign cloud sync threw:', custSyncErr && custSyncErr.message ? custSyncErr.message : String(custSyncErr));
+      this.db.transaction(() => {
+        this.db.run(
+          'UPDATE customer_tenant_agencies SET agency_id = ?, assigned_by = ?, assigned_at = CURRENT_TIMESTAMP WHERE company_id = ?',
+          [agencyId, userId, customerId],
+        );
+        this.db.run(
+          'INSERT INTO customer_tenant_agency_history (id, company_id, old_agency_id, new_agency_id, changed_by) VALUES (?,?,?,?,?)',
+          [generateId('ctah'), customerId, current.agency_id, agencyId, userId],
+        );
+      })();
+    } catch (mirrorErr) {
+      console.error('[agency-control] reassign local mirror failed (cloud authority unchanged):', mirrorErr && mirrorErr.message ? mirrorErr.message : String(mirrorErr));
     }
 
     // Phase 1G: completed tenant reassignment (an UPDATE of the owning agency).
@@ -1501,7 +1587,7 @@ class AgencyControlService {
     if (!company) {
       try {
         const sb = await this._userScopedClient() || getSupabaseClient();
-        const { data } = await sb.from('companies').select('id, name, status').eq('id', customerId).limit(1);
+        const { data } = await sb.from('companies').select('id, name, legal_name, address, city, state, country, pincode, status').eq('id', customerId).limit(1);
         if (data && data[0]) company = data[0];
       } catch { /* fall through */ }
     }
@@ -1514,6 +1600,12 @@ class AgencyControlService {
     return {
       id: company.id,
       name: company.name,
+      legal_name: company.legal_name,
+      address: company.address,
+      city: company.city,
+      state: company.state,
+      country: company.country,
+      pincode: company.pincode,
       status: company.status,
       agencyId: current.agency_id,
       administrators: admins.map((a) => ({
@@ -1523,8 +1615,14 @@ class AgencyControlService {
   }
 
   /** Rename a customer tenant (updates the underlying `companies` row). */
-  async renameCustomer(userId, customerId, { name, email, full_name }, callerAgencyId = null, auditCtx = null) {
+  async renameCustomer(userId, customerId, { name, email, full_name, legal_name, address, city, state, country, pincode }, callerAgencyId = null, auditCtx = null) {
     const clean = String(name || '').trim();
+    const cleanLegalName = legal_name ? String(legal_name).trim() : null;
+    const cleanAddress = address ? String(address).trim() : null;
+    const cleanCity = city ? String(city).trim() : null;
+    const cleanState = state ? String(state).trim() : null;
+    const cleanCountry = country ? String(country).trim() || 'India' : null;
+    const cleanPincode = pincode ? String(pincode).trim() : null;
     if (!clean || clean.length > 200) {
       throw new ValidationError('Customer validation failed.', { name: 'Name is required (max 200 characters).' });
     }
@@ -1552,6 +1650,22 @@ class AgencyControlService {
     }
     const oldName = (this.db.get('SELECT name FROM companies WHERE id = ?', [customerId]) || {}).name || null;
     this.db.run('UPDATE companies SET name = ? WHERE id = ?', [clean, customerId]);
+
+    // Best-effort cloud mirror of the new tenant fields so read-back agrees once
+    // the Phase 1H companies columns are applied to production. Never fatal.
+    try {
+      const sb = await this._userScopedClient() || getSupabaseClient();
+      const cloudUpdate = {};
+      if (cleanLegalName !== null) cloudUpdate.legal_name = cleanLegalName;
+      if (cleanAddress !== null) cloudUpdate.address = cleanAddress;
+      if (cleanCity !== null) cloudUpdate.city = cleanCity;
+      if (cleanState !== null) cloudUpdate.state = cleanState;
+      if (cleanCountry !== null) cloudUpdate.country = cleanCountry;
+      if (cleanPincode !== null) cloudUpdate.pincode = cleanPincode;
+      if (Object.keys(cloudUpdate).length) {
+        await sb.from('companies').update(cloudUpdate).eq('id', customerId);
+      }
+    } catch { /* cloud update best-effort; local mirror already updated */ }
     // Keep the tenant administrator's login identity in sync when the edit
     // form includes an email/name (previously the email was silently ignored).
     let adminUpdated = false;
@@ -1614,19 +1728,33 @@ class AgencyControlService {
     }
     if (!current) throw new NotFoundError('Customer', customerId);
     await this.assertAgencyInScope(userId, current.agency_id, callerAgencyId);
-    // Delete locally (best-effort)
+    // ── PHASE 3/6 (Supabase-only accounts): the cloud delete runs FIRST and
+    // its failure aborts the operation — the mapping is authoritative in
+    // Supabase, and a failed cloud delete must not leave a half-removed
+    // tenant. The local mirror delete runs only AFTER cloud success.
+    try {
+      const sb = await this._userScopedClient() || getSupabaseClient();
+      const { error } = await sb.from('customer_tenant_agencies').delete().eq('company_id', customerId);
+      if (error) {
+        throw new AppError(
+          error.message || 'Supabase customer tenant removal failed',
+          'SUPABASE_CTA_REMOVE_FAILED',
+          502,
+        );
+      }
+      await sb.from('customer_tenant_agency_history').delete().eq('company_id', customerId);
+    } catch (cloudErr) {
+      if (cloudErr && cloudErr.code === 'SUPABASE_CTA_REMOVE_FAILED') throw cloudErr;
+      console.error('[agency-control] customer removal cloud operation failed:', cloudErr && cloudErr.message ? cloudErr.message : String(cloudErr));
+      throw new AppError('Supabase customer tenant removal failed.', 'SUPABASE_CTA_REMOVE_FAILED', 502);
+    }
+    // Local operational mirror (post-cloud-success; failure is not fatal).
     try {
       this.db.transaction(() => {
         this.db.run('DELETE FROM customer_tenant_agencies WHERE company_id = ?', [customerId]);
         this.db.run('DELETE FROM customer_tenant_agency_history WHERE company_id = ?', [customerId]);
       })();
     } catch { /* no local mirror — ok */ }
-    // Delete from Supabase
-    try {
-      const sb = await this._userScopedClient() || getSupabaseClient();
-      await sb.from('customer_tenant_agencies').delete().eq('company_id', customerId);
-      await sb.from('customer_tenant_agency_history').delete().eq('company_id', customerId);
-    } catch { /* best-effort */ }
 
     // Phase 1G: completed tenant removal (mapping deletion; companies row kept).
     await this._auditCustomerTenant({
@@ -1747,21 +1875,83 @@ class AgencyControlService {
       throw new ValidationError('Admin validation failed.', { email: 'A user with this email/username already exists.' });
     }
 
-    // 3. Hash + insert. The users.company_id FK must exist; the customer's
-    // companies row was created by createCustomer, so it does.
-    const passwordHash = await require('../auth/password').PasswordService.hash(passwordStr);
-    const newUserId = generateId('usr');
-    this.db.transaction(() => {
-      this.db.run(
-        `INSERT INTO users (id, company_id, username, email, password_hash, full_name, role, status)
-         VALUES (?,?,?,?,?,?,?,?)`,
-        [newUserId, customerId, clean.username || null, clean.email, passwordHash, clean.fullName, 'CUSTOMER_ADMIN', 'ACTIVE'],
+    // 3. AUTH & IDENTITY (PHASE 4 — Supabase Auth is authoritative):
+    // The customer administrator's Auth identity is provisioned through the
+    // trusted provisioning architecture (SUPABASE_PROVISION_URL → Edge Function
+    // with the service role server-side). The local users row is an operational
+    // mirror written only AFTER a successful Auth provisioning, carrying the
+    // returned Auth UUID in supabase_user_id (uuid mapping preserved).
+    // An existing Auth identity for the same email is LINKED, never taken over:
+    // the Edge Function resolves role/parent from trusted data and returns 409
+    // CONFLICT when the existing account does not demonstrably match.
+    // When provisioning is not configured, the operation fails closed (503) —
+    // no local-only administrator substitute is created.
+    const provision = require('./agency-admin-provision');
+    if (!provision.isProvisioningConfigured()) {
+      throw new AppError(
+        'Supabase Auth administrator provisioning is not configured. Set SUPABASE_PROVISION_URL to delegate privileged Auth operations.',
+        'PROVISION_NOT_CONFIGURED',
+        503,
       );
-    })();
+    }
+    const { getUserAccessToken } = require('../auth/userTokenProvider');
+    const cloudCallerJwt = await getUserAccessToken();
+    if (!cloudCallerJwt) {
+      throw new AppError('Cannot provision administrator: no cloud session for the provisioning service.', 'PROVISION_NO_CLOUD_SESSION', 502);
+    }
+    // The customer tenant's company id must be a canonical cloud id. Resolve
+    // the local company id to its cloud UUID form for the profile linkage.
+    const cloudCompanyId = isUuid(customerId) ? customerId : localIdToCloudUuid(customerId);
+    const provisionResult = await provision.provisionCustomerAuthUser({
+      email: clean.email,
+      password: passwordStr,
+      parentAgencyId: isUuid(current.agency_id) ? current.agency_id : localIdToCloudUuid(current.agency_id),
+      callerJwt: `Bearer ${cloudCallerJwt}`,
+      fullName: clean.fullName,
+      username: clean.username || clean.email.split('@')[0],
+      customerName: customerId,
+    });
+    const authUser = provisionResult && provisionResult.user;
+    const authCreated = Boolean(provisionResult && provisionResult.created);
+    if (!authUser || !authUser.id) {
+      throw new AppError('Supabase Auth provisioning returned no user identity.', 'PROVISION_INVALID_RESPONSE', 502);
+    }
 
-    // 4. Cloud sync — best-effort; supabase_users is a read-only mirror and
-    // auth accounts are provisioned through Supabase Auth by the login flow,
-    // so a silent skip is correct here (same policy as agency admins).
+    // 4. Local operational mirror — written only AFTER successful Auth
+    // provisioning. Rollback (provisioning) applies ONLY when this identity was
+    // newly created; a pre-existing Auth account is never deleted.
+    const passwordHash = await require('../auth/password').PasswordService.hash(passwordStr);
+    const newUserId = authUser.id;
+    try {
+      this.db.transaction(() => {
+        this.db.run(
+          `INSERT OR IGNORE INTO users (id, company_id, username, email, password_hash, full_name, role, status, supabase_user_id)
+           VALUES (?,?,?,?,?,?,?,?,?)`,
+          [newUserId, customerId, clean.username || null, clean.email, passwordHash, clean.fullName, 'CUSTOMER_ADMIN', 'ACTIVE', authUser.id],
+        );
+        // Keep the local mirror row keyed on the local id when the Auth UUID
+        // id is not usable as the local users primary key format.
+        this.db.run(
+          `INSERT OR IGNORE INTO users (id, company_id, username, email, password_hash, full_name, role, status, supabase_user_id)
+           VALUES (?,?,?,?,?,?,?,?,?)`,
+          [generateId('usr'), customerId, clean.username || null, clean.email, passwordHash, clean.fullName, 'CUSTOMER_ADMIN', 'ACTIVE', authUser.id],
+        );
+      })();
+    } catch (localErr) {
+      if (authCreated) {
+        const { error: rollbackError } = await provision.rollbackProvisionedUser({
+          userId: authUser.id,
+          callerJwt: `Bearer ${cloudCallerJwt}`,
+        });
+        if (rollbackError && !rollbackError.ok) {
+          console.error('[customer-admin] rollback of provisioned Auth identity failed after local mirror failure', { authUserId: authUser.id });
+        }
+      }
+      throw localErr;
+    }
+
+    // Cloud mirror (profiles) is handled by the provisioning Edge Function
+    // itself — no additional best-effort write is required here.
 
     // Phase 1G: completed administrator assignment for this tenant.
     await this._auditCustomerTenant({

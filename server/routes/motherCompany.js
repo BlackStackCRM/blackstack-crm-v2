@@ -510,6 +510,12 @@ router.post('/customer-tenants',
         fullName: full_name,
         username: email.split('@')[0],
         customerName: name,
+        legal_name: restPayload.legal_name,
+        address: restPayload.address,
+        city: restPayload.city,
+        state: restPayload.state,
+        country: restPayload.country,
+        pincode: restPayload.pincode,
       });
 
       // Phase 1G: ONE audit entry for the COMPLETED provisioning. The Edge
@@ -674,6 +680,12 @@ router.post('/agencies/:id/customer-tenants',
         fullName: full_name,
         username: email.split('@')[0],
         customerName: name,
+        legal_name: restPayload.legal_name,
+        address: restPayload.address,
+        city: restPayload.city,
+        state: restPayload.state,
+        country: restPayload.country,
+        pincode: restPayload.pincode,
       });
 
       // Phase 1G: ONE audit entry for the COMPLETED provisioning (see the
@@ -799,15 +811,21 @@ router.post('/agencies/:id/administrators',
       const existingLink = existingLocal && service.db.get(
         'SELECT id, agency_id, status FROM agency_administrators WHERE user_id = ?', [existingLocal.id],
       );
-      const { isConfigured, getSupabaseClient } = require('../config/supabase');
+      const { getServiceRoleClient } = require('../config/supabase');
       const { ensureAgencyAuthUser, findAuthUserByEmail } = require('../services/agency-admin-auth');
       // Phase 73: when a trusted provisioning endpoint is configured, delegate the
       // privileged Auth admin call to it (service role stays server-side). When it
-      // is NOT configured, keep the existing anon-only behaviour (which surfaces a
-      // clear error) — never a local-only administrator substitute.
+      // is NOT configured, the desktop cannot call auth.admin.* APIs directly —
+      // require provisioning instead of silently skipping Auth creation.
       const provision = require('../services/agency-admin-provision');
       const useProvisioning = provision.isProvisioningConfigured();
-      const sb = (!useProvisioning && isConfigured()) ? getSupabaseClient() : null;
+      let sb = null;
+      if (!useProvisioning) {
+        sb = getServiceRoleClient();
+        if (!sb) {
+          throw new AppError('Supabase Auth administrator provisioning is not configured. Set SUPABASE_PROVISION_URL to delegate privileged Auth operations.', 'PROVISION_NOT_CONFIGURED', 503);
+        }
+      }
       const authMatch = sb ? await findAuthUserByEmail(sb, normalizedEmail) : null;
       if (existingLink && existingLink.agency_id !== localAgencyId) {
         throw new AppError('This account is already linked to another agency.', 'CONFLICT', 409);
